@@ -1,0 +1,14 @@
+# MORPHXGEN light mode
+[theme]
+base = "light"
+primaryColor = "#e48484"
+backgroundColor = "#f2f1ed"
+secondaryBackgroundColor = "#e7e6e1"
+textColor = "#222222"
+font = "monospace"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false

@@ -1,0 +1,36 @@
+# ELM lattice prototype: default parameters (PROVISIONAL, from the project research)
+# Tags: PUB = published, DERIVED = computed from published, GUESS = estimate to be replaced by measurements
+material:            # BSA-PEGDA: 30 wt% BSA, 10 wt% PEGDA 700, 2 wt% LAP
+  q_equilibrium: 1.56          # PUB (Altin-Yavuzarslan 2023), dry-reference volumetric, LB
+  phi_as_printed: 0.36         # DERIVED polymer volume fraction as printed
+  D_water_m2_s: 1.0e-10        # GUESS effective water diffusivity
+  E_Pa: 1.5e6                  # PUB compressive modulus, cell-free
+  poisson: 0.40                # GUESS
+hydration:
+  initial_water_activity: 0.95 # GUESS: part has dried to the growth threshold before rewetting
+  uptake_hours: 2.0            # simulated immersion time
+  report_minutes: 10           # time at which uptake and penetration are reported
+  relative_humidity: 0.50      # drying environment
+  h_mass_m_s: 5.0e-3           # GUESS evaporation mass-transfer coefficient, still air
+  vent_length_mm: 1.0          # GUESS how fast evaporation is shaded inside the lattice
+  drying_hours: 6.0
+  allowable_swelling_stress_MPa: 0.15   # GUESS
+livability:
+  organism: E. coli
+  aw_growth: 0.95              # GUESS
+  target_hours: 6.0            # hours above aw_growth that count as fully livable
+  oxygen_limit: false
+  oxygen_depth_um: 60          # GUESS active-growth O2 penetration at 1e10 cells/mL
+printer:                       # PUB Sun et al. 2025, Anycubic Photon Mono X 6K
+  pixel_um: 34.4
+  min_strut_diameter_um: 206
+  min_gap_um: 206
+  max_wicking_pore_um: 1000
+domain:
+  size_mm: 5.0
+  voxel_um: 125                # coarse voxel for optimization speed
+optimizer:
+  generations: 6
+  elite: 4
+  seed: 7
+  weights: {uptake: 1.0, swelling: 1.0, livability: 1.0}

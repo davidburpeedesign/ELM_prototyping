@@ -1,0 +1,78 @@
+"""Parameter loading and derived material constants."""
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+
+import yaml
+
+DEFAULTS_PATH = Path(__file__).resolve().parents[2] / "config" / "defaults.yaml"
+
+RHO_WATER = 1000.0  # kg/m3
+
+
+def load_params(path: str | Path | None = None) -> dict:
+    with open(path or DEFAULTS_PATH, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def merged(base: dict, overrides: dict | None) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (overrides or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merged(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def saturation_vapour_density(temp_c: float = 22.0) -> float:
+    """kg/m3 of water vapour at saturation (Tetens formula + ideal gas)."""
+    p = 610.78 * math.exp(17.27 * temp_c / (temp_c + 237.3))
+    return p * 0.018015 / (8.314 * (temp_c + 273.15))
+
+
+class Material:
+    """BSA-PEGDA derived constants and a Flory-Huggins style sorption isotherm.
+
+    The isotherm is normalised so that water activity is 1 at the published
+    equilibrium swelling; chi is fitted to that single point. Replace with a
+    measured isotherm when the lab data exists.
+    """
+
+    def __init__(self, p: dict):
+        m = p["material"]
+        self.q = float(m["q_equilibrium"])
+        self.phi_eq = 1.0 / (1.0 + self.q)
+        self.phi_print = float(m["phi_as_printed"])
+        self.w_eq = 1.0 - self.phi_eq
+        self.D = float(m["D_water_m2_s"])
+        self.E = float(m["E_Pa"])
+        self.nu = float(m["poisson"])
+        pe = self.phi_eq
+        self.chi = -(math.log(1 - pe) + pe) / pe**2
+
+    def water_activity(self, w):
+        import numpy as np
+
+        phi = np.clip(1.0 - w, 1e-4, 0.9999)
+        a = (1 - phi) * np.exp(phi + self.chi * phi**2)
+        return np.clip(np.where(phi <= self.phi_eq, 1.0, a), 0.0, 1.0)
+
+    def water_at_activity(self, a_target: float) -> float:
+        lo, hi = 0.0, self.w_eq
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if float(self.water_activity(mid)) < a_target:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    def volumetric_strain(self, w):
+        """Strain relative to the as-printed state: polymer volume is conserved."""
+        import numpy as np
+
+        phi = np.clip(1.0 - w, 1e-4, 1.0)
+        return self.phi_print / phi - 1.0

@@ -1,0 +1,20 @@
+[project]
+name = "elm-lattice-lab"
+version = "0.1.0"
+description = "Prototype: multi-agent design of stochastic lattices for engineered living materials (BSA-PEGDA)"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2.0",
+  "scipy>=1.13",
+  "scikit-image>=0.24",
+  "pyyaml>=6.0",
+  "pandas>=2.2",
+  "plotly>=5.24",
+  "streamlit>=1.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
