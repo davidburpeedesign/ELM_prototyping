@@ -11,9 +11,9 @@ from typing import Callable
 
 import numpy as np
 
-from .agents import (Design, ExplorerAgent, HydrationAgent, LivabilityAgent, MaterialAgent,
+from .agents import (HEAT, BreederAgent, Design, ExplorerAgent, HydrationAgent, LivabilityAgent, MaterialAgent,
                      PrintabilityAgent, SwellingAgent, evaluate)
-from .lattice import BOUNDS, Genome
+from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome
 
 OBJECTIVES = ("uptake", "swelling", "livability")
 
@@ -38,7 +38,14 @@ def random_genome(rng) -> Genome:
     vals = {k: float(rng.uniform(*BOUNDS[k])) for k in BOUNDS}
     vals["radius_um"] = float(rng.uniform(110, 300))
     vals["spacing_mm"] = float(rng.uniform(0.6, 1.4))
-    return Genome(**vals, seed=int(rng.integers(1, 2**31 - 1)))
+    vals["skin_mm"] = float(rng.choice([0.0, rng.uniform(0.1, 0.6)]))
+    vals["skin_density"] = float(rng.uniform(0.6, 1.0))
+    vals["node_bulb"] = float(rng.uniform(1.0, 1.6))
+    vals["aniso_z"] = float(rng.uniform(0.8, 1.3))
+    vals["flow_adapt"] = float(rng.choice([0.0, rng.uniform(0.2, 0.8)]))
+    for k, (lo, hi) in FIELD_BOUNDS.items():
+        vals[k] = tuple(rng.uniform(lo, hi, N_REGIONS) * 0.4)
+    return Genome(**vals, seed=int(rng.integers(1, 2**31 - 1))).clipped()
 
 
 def fitness(designs: list[Design], weights: dict) -> np.ndarray:
@@ -79,11 +86,14 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
 
     material = MaterialAgent(p)
     hydration, swelling, livability = HydrationAgent(), SwellingAgent(), LivabilityAgent(p)
-    explorer, printer = ExplorerAgent(), PrintabilityAgent()
+    explorer, printer, breeder = ExplorerAgent(), PrintabilityAgent(), BreederAgent()
+    HEAT["value"] = 1.0
+    best_f, stall = -np.inf, 0
     proposers = [hydration, swelling, livability, explorer]
     log = [f"[Material] {material.briefing(p)}"]
     contributions = {a.name: 0 for a in proposers}
     contributions["Seed"] = 0
+    contributions["Breeder"] = 0
 
     # 'spawn' everywhere, so Linux and macOS behave the same way Windows does
     pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) if workers > 1 else None
@@ -120,12 +130,27 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
                 log.append(f"  [Livability] {livability.assess(e)}")
                 log.append(f"  [Printability] {printer.assess(e, p)}")
                 log.append(f"  [Material] {material.assess(e)}")
+            # step-size adaptation: widen the search after a stall, narrow it after progress
+            lead = pop[order[0]]
+            wsum = sum(weights.values()) or 1.0
+            lead_f = sum(weights.get(k, 0) * lead.scores[k] for k in OBJECTIVES) / wsum
+            if lead_f > best_f + 1e-4:
+                best_f, stall = lead_f, 0
+                HEAT["value"] = max(0.7, HEAT["value"] * 0.85)
+            else:
+                stall += 1
+                HEAT["value"] = min(3.0, HEAT["value"] * 1.5)
+                log.append(f"  [Coordinator] No improvement for {stall} generation(s): mutation size x{HEAT['value']:.2f}.")
             jobs = []
             for e in elites:
                 for a in proposers:
                     child = a.propose(e.genome, e, rng)
                     child = printer.repair(child, e, rng)
                     jobs.append((child, p, a.name, gen))
+            for _ in range(max(1, elite_n // 2)):
+                i, j = rng.choice(len(elites), size=2, replace=False)
+                child = breeder.cross(elites[i].genome, elites[j].genome, rng)
+                jobs.append((printer.repair(child, elites[i], rng), p, breeder.name, gen))
             say(gen / (gens + 1), f"Generation {gen}/{gens}: evaluating {len(jobs)} agent proposals")
             kids = eval_many(jobs)
             for d in kids:

@@ -3,7 +3,7 @@
 Explicit finite differences on the gel mask. Open pores are treated as
 instantly flooded during immersion (capillary filling is minutes, gel
 diffusion is hours). During drying, gel surfaces lose water to air through a
-mass-transfer coefficient that is shaded with depth inside the lattice.
+mass-transfer coefficient shaded by the vapour path length through the open pores.
 All of this is a prototype model with provisional parameters.
 """
 from __future__ import annotations
@@ -29,6 +29,37 @@ def _shift(a, axis, step):
         sl_src[axis] = slice(None, -1); sl_dst[axis] = slice(1, None)
     out[tuple(sl_dst)] = a[tuple(sl_src)]
     return out
+
+
+def _shift_fill(a, axis, step, fill):
+    out = np.full_like(a, fill, dtype=np.float32)
+    sl_src = [slice(None)] * 3
+    sl_dst = [slice(None)] * 3
+    if step > 0:
+        sl_src[axis] = slice(1, None); sl_dst[axis] = slice(None, -1)
+    else:
+        sl_src[axis] = slice(None, -1); sl_dst[axis] = slice(1, None)
+    out[tuple(sl_dst)] = a[tuple(sl_src)]
+    return out
+
+
+def vapour_path_mm(gel: np.ndarray, voxel_um: float) -> np.ndarray:
+    """Geodesic distance (mm) from every open voxel to the outside air, moving
+    only through open space. Gel voxels and sealed pockets get inf."""
+    from skimage.graph import MCP_Geometric
+
+    void = ~gel
+    cost = np.where(void, 1.0, np.inf)
+    starts = np.zeros_like(void)
+    starts[0], starts[-1] = void[0], void[-1]
+    starts[:, 0], starts[:, -1] = void[:, 0], void[:, -1]
+    starts[:, :, -1] = void[:, :, -1]          # top open, base on a plate
+    pts = np.argwhere(starts)
+    if len(pts) == 0:
+        return np.full(gel.shape, np.inf, np.float32)
+    dist, _ = MCP_Geometric(cost, fully_connected=False).find_costs(pts)
+    dist = np.where(void, dist + 0.5, np.inf) * voxel_um / 1000.0
+    return dist.astype(np.float32)
 
 
 @dataclass
@@ -117,14 +148,21 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
     # ---------- 2. drying in air ----------
     csat = saturation_vapour_density(22.0)
     rh = float(hyd["relative_humidity"])
-    ax_c = [(np.arange(n) + 0.5) * voxel_um / 1000 for n in gel.shape]
-    X, Y, Z = np.meshgrid(*ax_c, indexing="ij")
-    Lx, Ly, Lz = [n * voxel_um / 1000 for n in gel.shape]
-    # base sits on a plate, so distance to the open air uses the sides and top
-    to_air = np.minimum.reduce([X, Lx - X, Y, Ly - Y, Lz - Z])
-    shade = np.exp(-to_air / float(hyd["vent_length_mm"]))
-    hm = float(hyd["h_mass_m_s"]) * shade
-    evap_coeff = (hm * csat / (RHO_WATER * h)).astype(np.float32)  # 1/s per open face
+    # Evaporation is shaded by the vapour path: each exposed gel face loses water
+    # according to the geodesic distance, through open pores, to the outside air
+    # (sides and top; the base sits on a plate). Dense skins and tortuous pores
+    # therefore keep the interior humid; sealed pockets do not evaporate at all.
+    geo = vapour_path_mm(gel, voxel_um)
+    L = float(hyd["vent_length_mm"])
+    face_open = np.zeros(gel.shape, np.float32)
+    for ax in AXES:
+        for st in (1, -1):
+            nb_geo = _shift_fill(geo, ax, st, fill=np.inf if (ax == 2 and st == -1) else 0.0)
+            nb_gel = _shift_fill(g, ax, st, fill=0.0)
+            face_open += (1 - nb_gel) * np.exp(-nb_geo / L)
+    face_open *= g
+    hm = float(hyd["h_mass_m_s"])
+    evap_coeff = np.float32(hm * csat / (RHO_WATER * h))  # 1/s per fully open face
     t_dry = hyd["drying_hours"] * 3600
     steps_d = int(np.ceil(t_dry / dt))
     aw_g = float(liv["aw_growth"])
@@ -141,7 +179,7 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         lap = np.zeros_like(wd)
         for ax, st, nb in nbs:
             lap += nb * (_shift(wd, ax, st) - wd)
-        evap = evap_coeff * n_open * np.clip(aw - rh, 0, None)
+        evap = evap_coeff * face_open * np.clip(aw - rh, 0, None)
         wd = np.clip(wd + (lam * lap - evap * dt) * g, 0.02, 1.0)
     target = liv["target_hours"] * 3600
     live_score = np.clip(above / target, 0, 1)
@@ -151,7 +189,17 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
     livability = float(live_score[gel].mean())
     viable_fraction = float((live_score[gel] >= 0.999).mean())
 
+    from .lattice import N_REGIONS, region_index
+    reg = region_index(gel.shape, voxel_um)
+    oct_up, oct_live, oct_gel = [], [], []
+    for i in range(N_REGIONS):
+        mk = gel & (reg == i)
+        oct_gel.append(float(mk.sum() / max((reg == i).sum(), 1)))
+        oct_up.append(float(prog_rep[mk].mean()) if mk.any() else 1.0)
+        oct_live.append(float(live_score[mk].mean()) if mk.any() else 0.0)
+
     metrics = {
+        "_oct_uptake": oct_up, "_oct_live": oct_live, "_oct_gel": oct_gel,
         "gel_volume_fraction": ngel / gel.size,
         "uptake_at_report": uptake_rep,
         "t90_min": t90,
@@ -172,5 +220,6 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
     if keep_fields:
         fields = {"progress_report": prog_rep.astype(np.float32),
                   "livability": np.where(gel, live_score, np.nan).astype(np.float32),
-                  "depth_mm": depth.astype(np.float32)}
+                  "depth_mm": depth.astype(np.float32),
+                  "vapour_path_mm": np.where(np.isfinite(geo), geo, np.nan).astype(np.float32)}
     return Result(metrics=metrics, curves=curves, fields=fields)

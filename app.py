@@ -233,22 +233,29 @@ with tab_lat:
                       aspectmode="cube", camera=dict(eye=dict(x=1.25, y=1.25, z=0.85)))
     st.plotly_chart(void_layout(fig, 640, "Winning lattice · struts banded by radius"), width="stretch", theme=None)
     g = best.genome
+    rf = " ".join(f"{x:+.2f}" for x in g.radius_field)
+    sf = " ".join(f"{x:+.2f}" for x in g.spacing_field)
     st.markdown(f'<div class="mx-sub">Genome · spacing {g.spacing_mm:.2f} mm (z-grade {g.spacing_grad_z:+.2f}) · radius '
                 f'{g.radius_um:.0f} µm (z-grade {g.radius_grad_z:+.2f}, core-grade {g.radius_grad_core:+.2f}) · '
-                f'connectivity {g.connectivity:.1f} · jitter {g.jitter:.2f} · seed {g.seed} · from the {best.origin} agent</div>',
+                f'skin {g.skin_mm:.2f} mm at x{g.skin_density:.2f} spacing · node bulbs x{g.node_bulb:.2f} · '
+                f'vertical bias {g.aniso_z:.2f} · flow growth {g.flow_adapt:.2f} · connectivity {g.connectivity:.1f} · '
+                f'jitter {g.jitter:.2f} · seed {g.seed} · from the {best.origin} agent<br>'
+                f'Regional radius grading (8 octants) {rf}<br>Regional spacing grading {sf}</div>',
                 unsafe_allow_html=True)
 
 with tab_fields:
     F = best.fields
     n = F["livability"].shape[2]
     k = st.slider("Slice height (voxel layer)", 0, n - 1, n // 2)
-    a, b = st.columns(2)
-    for col, key, title, cs in [(a, "progress_report", f"Rewetting progress at {p_run['hydration']['report_minutes']} min", HOT_SCALE),
-                                (b, "livability", "Livability (time above growth threshold / target)", HOT_SCALE)]:
+    a, b, c = st.columns(3)
+    for col, key, title, cs in [(c, "vapour_path_mm", "Vapour path to open air (mm)", [[0, RAMP[8]], [0.5, RAMP[6]], [1, RAMP[3]]]),
+                                (a, "progress_report", f"Rewetting progress at {p_run['hydration']['report_minutes']} min", HOT_SCALE),
+                                (b, "livability", "Livability (share of target time)", HOT_SCALE)]:
         arr = F[key][:, :, k].T.astype(float)
         if key == "progress_report":
             arr = np.where(best.gel[:, :, k].T, arr, np.nan)
-        fig = go.Figure(go.Heatmap(z=arr, colorscale=cs, zmin=0, zmax=1, colorbar=dict(tickfont=dict(color=BG))))
+        zmax = float(np.nanmax(arr)) if key == "vapour_path_mm" and np.isfinite(np.nanmax(arr)) else 1
+        fig = go.Figure(go.Heatmap(z=arr, colorscale=cs, zmin=0, zmax=zmax, colorbar=dict(tickfont=dict(color=BG))))
         fig.update_yaxes(scaleanchor="x")
         col.plotly_chart(void_layout(fig, 460, title), width="stretch", theme=None)
 

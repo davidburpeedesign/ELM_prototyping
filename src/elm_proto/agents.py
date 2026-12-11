@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 from scipy import ndimage
 
-from .lattice import BOUNDS, Genome, Lattice, generate, voxelize
+from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome, Lattice, generate, voxelize
 from .params import Material
 from .physics import simulate
 
@@ -32,13 +32,36 @@ class Design:
     uid: int = 0
 
 
+# Mutation size multiplier. The coordinator raises it when the search stalls
+# and lowers it again after an improvement (simple step-size adaptation).
+HEAT = {"value": 1.0}
+
+
 def _nudge(g: Genome, rng, **rel) -> Genome:
     """Move genes by relative amounts (fraction of their range) plus a little noise."""
     vals = {}
+    h = HEAT["value"]
     for k, d in rel.items():
         lo, hi = BOUNDS[k]
-        vals[k] = getattr(g, k) + (d + rng.normal(0, 0.03)) * (hi - lo)
+        vals[k] = getattr(g, k) + (h * d + rng.normal(0, 0.03 * h)) * (hi - lo)
     return replace(g, **vals).clipped()
+
+
+def _nudge_field(g: Genome, name: str, deltas, rng) -> Genome:
+    """Move per-region grading coefficients (one per octant)."""
+    lo, hi = FIELD_BOUNDS[name]
+    h = HEAT["value"]
+    cur = np.asarray(getattr(g, name), float)
+    new = cur + (h * np.asarray(deltas, float) + rng.normal(0, 0.02 * h, N_REGIONS)) * (hi - lo)
+    return replace(g, **{name: tuple(new)}).clipped()
+
+
+def _worst_regions(values, k=2, low=True):
+    v = np.asarray(values, float)
+    order = np.argsort(v if low else -v)
+    mask = np.zeros(N_REGIONS)
+    mask[order[:k]] = 1.0
+    return mask
 
 
 def _maybe_reseed(g: Genome, rng, p=0.5) -> Genome:
@@ -71,8 +94,9 @@ def objective_scores(m: dict, p: dict) -> dict:
     w0 = mat.water_at_activity(p["hydration"]["initial_water_activity"])
     h = p["domain"]["voxel_um"] * 1e-6
     n = round(p["domain"]["size_mm"] / (p["domain"]["voxel_um"] / 1000))
-    ref_mg = (mat.w_eq - w0) * 0.5 * n**3 * h**3 * 1000 * 1e6  # water a half-solid block would take up
-    uptake = 0.7 * m["uptake_at_report"] + 0.3 * min(1.0, m["water_taken_up_mg"] / ref_mg)
+    ref_mg = (mat.w_eq - w0) * 0.8 * n**3 * h**3 * 1000 * 1e6  # water an 80%-solid block would take up
+    # speed of rewetting and amount of water banked both count: thin struts win speed, more gel wins amount
+    uptake = 0.5 * m["uptake_at_report"] + 0.5 * min(1.0, m["water_taken_up_mg"] / ref_mg)
     # share of the free swelling that is NOT fighting itself (uneven fronts cause stress)
     swelling = 1.0 - min(1.0, m["swelling_mismatch_ratio"])
     return {"uptake": float(uptake), "swelling": float(max(swelling, 0.0)), "livability": float(m["livability_score"])}
@@ -110,10 +134,20 @@ class HydrationAgent:
                 f"front {m['penetration_mm']:.2f} mm deep, {m['water_taken_up_mg']:.1f} mg taken up.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
-        if d.metrics["uptake_at_report"] < 0.9:      # slow: thinner struts, more surface
-            g = _nudge(g, rng, radius_um=-0.08, spacing_mm=-0.05)
-        else:                                          # fast already: take up more water
-            g = _nudge(g, rng, radius_um=+0.04, connectivity=+0.08)
+        m = d.metrics
+        slow = _worst_regions(m["_oct_uptake"], k=2, low=True)
+        if m["uptake_at_report"] < 0.9:
+            # thin the struts only where rewetting lags; open vertical wicking paths
+            g = _nudge_field(g, "radius_field", -0.12 * slow, rng)
+            g = _nudge(g, rng, aniso_z=+0.05)
+        elif rng.random() < 0.5:
+            # route water: grow a Physarum-style delivery network from the wet base
+            g = _nudge(g, rng, flow_adapt=+0.15)
+        else:
+            # rewetting is fast everywhere: bank more water where the gel is sparse
+            sparse = _worst_regions(m["_oct_gel"], k=2, low=True)
+            g = _nudge_field(g, "radius_field", +0.10 * sparse, rng)
+            g = _nudge(g, rng, node_bulb=+0.06, connectivity=+0.05)
         return _maybe_reseed(g, rng)
 
 
@@ -128,10 +162,15 @@ class SwellingAgent:
                 f"stress proxy {m['swelling_mismatch_stress_MPa']:.3f} MPa{flag}.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
-        # uneven swelling comes from thick sections and strong thickness gradients
-        return _maybe_reseed(_nudge(g, rng, radius_um=-0.05,
-                                    radius_grad_z=-0.3 * np.sign(g.radius_grad_z) * min(1, abs(g.radius_grad_z) * 3),
-                                    radius_grad_core=-0.3 * np.sign(g.radius_grad_core) * min(1, abs(g.radius_grad_core) * 3)), rng)
+        # uneven swelling comes from thick-thin contrast: smooth the grading fields
+        # toward their mean and soften the global gradients and node bulbs
+        rf = np.asarray(g.radius_field); sf = np.asarray(g.spacing_field)
+        g = _nudge_field(g, "radius_field", -0.5 * (rf - rf.mean()), rng)
+        g = _nudge_field(g, "spacing_field", -0.5 * (sf - sf.mean()), rng)
+        g = _nudge(g, rng, radius_um=-0.03, node_bulb=-0.05,
+                   radius_grad_z=-0.3 * np.sign(g.radius_grad_z) * min(1, abs(g.radius_grad_z) * 3),
+                   radius_grad_core=-0.3 * np.sign(g.radius_grad_core) * min(1, abs(g.radius_grad_core) * 3))
+        return _maybe_reseed(g, rng)
 
 
 class LivabilityAgent:
@@ -148,22 +187,51 @@ class LivabilityAgent:
                 f"above a_w {self.p['livability']['aw_growth']} for the full target.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
+        m = d.metrics
+        dry = _worst_regions(m["_oct_live"], k=3, low=True)
         if self.p["livability"].get("oxygen_limit"):
-            # oxygen-limited: water reservoirs in the core, thin aerobic struts at the skin
-            g = _nudge(g, rng, radius_grad_core=+0.08, spacing_mm=-0.04)
+            # oxygen-limited: keep struts thin, shelter the interior with a denser skin
+            g = _nudge_field(g, "spacing_field", -0.10 * dry, rng)
+            g = _nudge(g, rng, skin_mm=+0.06, skin_density=-0.06)
         else:
-            # drying-limited: thicker, denser core holds water longer
-            g = _nudge(g, rng, radius_um=+0.07, radius_grad_core=+0.08, spacing_grad_z=+0.05)
+            # drying-limited: thicken where the gel dries first, and slow evaporation
+            # with a denser skin (longer vapour path) and water-holding node bulbs
+            g = _nudge_field(g, "radius_field", +0.12 * dry, rng)
+            choice = rng.integers(4)
+            if choice == 0:
+                g = _nudge(g, rng, skin_mm=+0.08, skin_density=-0.08)
+            elif choice == 1:
+                g = _nudge(g, rng, node_bulb=+0.10)
+            elif choice == 2 and g.flow_adapt > 0.2:
+                g = _nudge(g, rng, flow_adapt=+0.10)
+            else:
+                g = _nudge(g, rng, radius_grad_core=+0.08, spacing_mm=-0.04)
         return _maybe_reseed(g, rng)
 
 
 class ExplorerAgent:
-    """Stochastic exploration: random gene jumps and fresh random seeds."""
+    """Stochastic exploration: random gene jumps, random regional grading, fresh seeds."""
     name = "Explorer"
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         keys = rng.choice(list(BOUNDS), size=2, replace=False)
-        return _maybe_reseed(_nudge(g, rng, **{k: rng.normal(0, 0.15) for k in keys}), rng, p=1.0)
+        g = _nudge(g, rng, **{k: rng.normal(0, 0.15) for k in keys})
+        if rng.random() < 0.5:
+            g = _nudge_field(g, str(rng.choice(list(FIELD_BOUNDS))), rng.normal(0, 0.15, N_REGIONS), rng)
+        return _maybe_reseed(g, rng, p=1.0)
+
+
+class BreederAgent:
+    """Crossover: mixes the genes of two lead designs, region by region."""
+    name = "Breeder"
+
+    def cross(self, a: Genome, b: Genome, rng) -> Genome:
+        vals = {k: (getattr(a, k) if rng.random() < 0.5 else getattr(b, k)) for k in BOUNDS}
+        for k in FIELD_BOUNDS:
+            take = rng.random(N_REGIONS) < 0.5
+            vals[k] = tuple(np.where(take, getattr(a, k), getattr(b, k)))
+        vals["seed"] = int(rng.integers(1, 2**31 - 1))
+        return replace(a, **vals).clipped()
 
 
 class PrintabilityAgent:
@@ -215,7 +283,11 @@ class PrintabilityAgent:
         if m.get("max_pore_um", 0) > d_max(d):
             g = _nudge(g, rng, spacing_mm=-0.06, radius_um=+0.03)
         if m.get("narrow_void_fraction", 0) > 0.15 or m.get("sealed_void_fraction", 0) > 0.005:
-            g = _nudge(g, rng, jitter=-0.1, spacing_mm=+0.03)
+            # too-tight space: loosen the skin first, then the whole lattice
+            if g.skin_mm > 0.05 and g.skin_density < 0.9:
+                g = _nudge(g, rng, skin_density=+0.10)
+            else:
+                g = _nudge(g, rng, jitter=-0.1, spacing_mm=+0.03)
         if m.get("connected_fraction", 1) < 0.98:
             g = _nudge(g, rng, connectivity=+0.15)
         return g.clipped()

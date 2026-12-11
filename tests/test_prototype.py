@@ -52,3 +52,23 @@ def test_lattice_is_connected_after_repair():
     lab, n = ndimage.label(gel)
     sizes = np.bincount(lab.ravel())[1:]
     assert sizes.max() / sizes.sum() > 0.95
+
+
+def test_physarum_conserves_strut_volume_and_thickens_trunks():
+    from elm_proto.lattice import physarum_radii
+    g = Genome(seed=2)
+    lat = generate(g, 4.0, 103)
+    L = np.linalg.norm(lat.nodes[lat.edges[:, 0]] - lat.nodes[lat.edges[:, 1]], axis=1)
+    r = physarum_radii(lat.nodes, lat.edges, lat.radii, 4.0, np.full(len(lat.nodes), g.spacing_mm), 103)
+    assert r.min() >= 103 - 1e-6
+    assert r.max() > 1.5 * lat.radii.max()
+    v0, v1 = (lat.radii**2 * L).sum(), (r**2 * L).sum()
+    assert abs(v1 - v0) / v0 < 0.15   # clamping at the minimum adds a little
+
+
+def test_dense_skin_lengthens_vapour_path():
+    from elm_proto.physics import vapour_path_mm
+    open_ = voxelize(generate(Genome(seed=3), 4.0, 103), 125)
+    skinned = voxelize(generate(Genome(seed=3, skin_mm=0.6, skin_density=0.45), 4.0, 103), 125)
+    a, b = vapour_path_mm(open_, 125), vapour_path_mm(skinned, 125)
+    assert np.nanmean(np.where(np.isfinite(b), b, np.nan)) > np.nanmean(np.where(np.isfinite(a), a, np.nan))
