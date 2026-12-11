@@ -2,8 +2,10 @@
 designs that best balance uptake, swelling and livability while printable."""
 from __future__ import annotations
 
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
@@ -83,10 +85,18 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
     contributions = {a.name: 0 for a in proposers}
     contributions["Seed"] = 0
 
-    pool = ProcessPoolExecutor(workers) if workers > 1 else None
+    # 'spawn' everywhere, so Linux and macOS behave the same way Windows does
+    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) if workers > 1 else None
     def eval_many(jobs):
+        nonlocal pool
         if pool:
-            return list(pool.map(_eval_job, jobs))
+            try:
+                return list(pool.map(_eval_job, jobs))
+            except BrokenProcessPool:
+                # e.g. Windows cannot spawn workers from this host process: carry on serially
+                pool.shutdown(wait=False, cancel_futures=True)
+                pool = None
+                log.append("[Coordinator] Parallel workers unavailable here; continuing on one core.")
         return [_eval_job(j) for j in jobs]
 
     uid = 0

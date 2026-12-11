@@ -16,7 +16,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from elm_proto.export import gel_to_stl  # noqa: E402
-from elm_proto.optimizer import OBJECTIVES, run  # noqa: E402
+from elm_proto.optimizer import OBJECTIVES  # noqa: E402
 from elm_proto.params import load_params  # noqa: E402
 
 # ---------------------------------------------------------------- MORPHXGEN tokens
@@ -74,6 +74,38 @@ def void_layout(fig, height=520, title=None):
     fig.update_xaxes(gridcolor="rgba(242,241,237,0.10)", zerolinecolor="rgba(242,241,237,0.20)", linecolor="rgba(242,241,237,0.30)")
     fig.update_yaxes(gridcolor="rgba(242,241,237,0.10)", zerolinecolor="rgba(242,241,237,0.20)", linecolor="rgba(242,241,237,0.30)")
     return fig
+
+
+def run_in_subprocess(p, workers, progress):
+    """Run the optimizer in a separate Python process so its worker pool can
+    start on Windows; stream progress lines back into the interface."""
+    import os
+    import pickle
+    import subprocess
+    import tempfile
+
+    src = str(Path(__file__).parent / "src")
+    env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""), PYTHONUNBUFFERED="1")
+    with tempfile.TemporaryDirectory() as tmp:
+        params_path, out_path = os.path.join(tmp, "params.json"), os.path.join(tmp, "result.pkl")
+        with open(params_path, "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        proc = subprocess.Popen([sys.executable, "-m", "elm_proto.worker", params_path, out_path, str(workers)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        tail = []
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line.startswith("PROGRESS "):
+                _, frac, msg = line.split(" ", 2)
+                progress(float(frac), msg)
+            elif line:
+                tail = (tail + [line])[-30:]
+        proc.wait()
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            st.error("The optimizer process failed:\n\n" + "\n".join(tail))
+            st.stop()
+        with open(out_path, "rb") as f:
+            return pickle.load(f)
 
 
 # ---------------------------------------------------------------- header
@@ -145,7 +177,7 @@ c2.markdown(f'<div class="mx-sub">{n_vox}³ voxels · about {evals} lattice eval
 
 if go_btn:
     bar = st.progress(0.0, text="Starting agents")
-    res = run(p, progress=lambda f, msg: bar.progress(min(f, 1.0), text=msg), workers=workers)
+    res = run_in_subprocess(p, workers, lambda f, msg: bar.progress(min(f, 1.0), text=msg))
     bar.empty()
     st.session_state["res"], st.session_state["p"] = res, p
 
@@ -246,7 +278,7 @@ with tab_agents:
     b.plotly_chart(void_layout(fig, 300, "Lead design by generation"), width="stretch", theme=None)
     con = {k: v for k, v in res.contributions.items() if k != "Seed"}
     fig = go.Figure(go.Bar(x=list(con), y=list(con.values()), marker_color=RAMP[6]))
-    fig.update_yaxes(title="proposals that made the lead group")
+    fig.update_yaxes(title="proposals kept")
     b.plotly_chart(void_layout(fig, 280, "Which agents moved the design"), width="stretch", theme=None)
 
 with tab_front:
