@@ -97,6 +97,13 @@ def hydration_sources(p: dict):
     n = int(src.get("count", 0))
     if n <= 0:
         return np.zeros((0, 2))
-    L = float(p["domain"]["size_mm"])
+    S = domain_size(p)
     rng = np.random.default_rng(int(src.get("seed", 0)))
-    return rng.uniform(0.1 * L, 0.9 * L, size=(n, 2))
+    return rng.uniform(0.1, 0.9, size=(n, 2)) * S[:2]
+
+
+def domain_size(p: dict):
+    """Domain (x, y, z) in mm; a single number means a cube."""
+    import numpy as np
+
+    return np.broadcast_to(np.asarray(p["domain"]["size_mm"], float), (3,)).copy()

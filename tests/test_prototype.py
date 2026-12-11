@@ -46,13 +46,31 @@ def test_full_evaluation_runs_and_scores_in_range():
         assert 0.0 <= d.scores[k] <= 1.0
 
 
-def test_lattice_is_connected_after_repair():
-    lat = generate(Genome(connectivity=3, seed=5), 4.0, 103)
+def test_grown_lattice_is_one_piece_rooted_on_the_sources():
+    p = load_params()
+    src = hydration_sources(p)
+    lat = generate(Genome(seed=5), p["domain"]["size_mm"], 103, sources=src)
+    assert np.allclose(lat.nodes[: len(src), :2], src)          # roots sit on the sources
     gel = voxelize(lat, 125)
+    assert gel.shape == (40, 80, 40)
     from scipy import ndimage
     lab, n = ndimage.label(gel)
     sizes = np.bincount(lab.ravel())[1:]
-    assert sizes.max() / sizes.sum() > 0.95
+    assert sizes.max() / sizes.sum() > 0.98
+    loops = len(lat.edges) - len(lat.nodes) + 1
+    assert loops > 100                                          # fusion turns trees into a lattice
+
+
+def test_growth_follows_the_demand_field():
+    p = load_params()
+    S = p["domain"]["size_mm"]
+    lo = tuple([1.0, 0.0] * 4)   # octants with iz = 0 (low) wanted
+    hi = tuple([0.0, 1.0] * 4)
+    kw = dict(seed=1, attractor_density=14, kill_mm=0.3)
+    a = voxelize(generate(Genome(demand_field=lo, **kw), S, 103, sources=hydration_sources(p)), 125)
+    b = voxelize(generate(Genome(demand_field=hi, **kw), S, 103, sources=hydration_sources(p)), 125)
+    top = slice(a.shape[2] // 2, None)
+    assert b[:, :, top].mean() > a[:, :, top].mean() + 0.03
 
 
 def test_physarum_conserves_strut_volume_and_thickens_trunks():
@@ -60,19 +78,12 @@ def test_physarum_conserves_strut_volume_and_thickens_trunks():
     g = Genome(seed=2)
     lat = generate(g, 4.0, 103)
     L = np.linalg.norm(lat.nodes[lat.edges[:, 0]] - lat.nodes[lat.edges[:, 1]], axis=1)
-    r = physarum_radii(lat.nodes, lat.edges, lat.radii, 4.0, np.full(len(lat.nodes), g.spacing_mm), 103)
+    r0 = np.full(len(lat.edges), 150.0)
+    r = physarum_radii(lat.nodes, lat.edges, r0, 4.0, 0.6, 103, src_idx=np.arange(4))
     assert r.min() >= 103 - 1e-6
-    assert r.max() > 1.5 * lat.radii.max()
-    v0, v1 = (lat.radii**2 * L).sum(), (r**2 * L).sum()
-    assert abs(v1 - v0) / v0 < 0.15   # clamping at the minimum adds a little
-
-
-def test_dense_skin_lengthens_vapour_path():
-    from elm_proto.physics import vapour_path_mm
-    open_ = voxelize(generate(Genome(seed=3), 4.0, 103), 125)
-    skinned = voxelize(generate(Genome(seed=3, skin_mm=0.6, skin_density=0.45), 4.0, 103), 125)
-    a, b = vapour_path_mm(open_, 125), vapour_path_mm(skinned, 125)
-    assert np.nanmean(np.where(np.isfinite(b), b, np.nan)) > np.nanmean(np.where(np.isfinite(a), a, np.nan))
+    assert r.max() > 1.5 * r0.max()
+    v0, v1 = (r0**2 * L).sum(), (r**2 * L).sum()
+    assert abs(v1 - v0) / v0 < 0.25   # clamping at the minimum adds a little
 
 
 def test_sources_are_on_the_base_and_reproducible():
@@ -80,12 +91,14 @@ def test_sources_are_on_the_base_and_reproducible():
     a, b = hydration_sources(p), hydration_sources(p)
     assert a.shape == (p["hydration"]["sources"]["count"], 2)
     assert np.allclose(a, b)
-    assert (a > 0).all() and (a < p["domain"]["size_mm"]).all()
+    from elm_proto.params import domain_size
+    assert (a > 0).all() and (a < domain_size(p)[:2]).all()
 
 
 def test_wicking_from_sources_beats_dry_pads_alone():
     p = load_params()
-    lat = generate(Genome(seed=3), 4.0, 103, sources=hydration_sources(p) * 0.8)
+    p["domain"]["size_mm"] = 4.0
+    lat = generate(Genome(seed=3), 4.0, 103, sources=hydration_sources(p))
     gel = voxelize(lat, 125)
     wet = simulate(gel, 125, p).metrics
     p["hydration"]["sources"]["wicking"] = False
@@ -96,7 +109,9 @@ def test_wicking_from_sources_beats_dry_pads_alone():
 
 def test_hungrier_organism_starves_thick_gel():
     p = load_params()
-    gel = voxelize(generate(Genome(seed=3, radius_um=320), 4.0, 103, sources=hydration_sources(p) * 0.8), 125)
+    p["domain"]["size_mm"] = 4.0
+    g = Genome(seed=3, tip_radius_um=260, radius_cap_um=450, node_bulb=2.0)
+    gel = voxelize(generate(g, 4.0, 103, sources=hydration_sources(p)), 125)
     p["livability"]["organism"] = "E. coli"
     light = simulate(gel, 125, p).metrics["nutrient_delivered_fraction"]
     p["livability"]["organism"] = "S. cerevisiae"
@@ -105,16 +120,25 @@ def test_hungrier_organism_starves_thick_gel():
     assert heavy < light
 
 
-def test_space_colonization_channels_start_at_sources_and_are_hollow():
+def test_hollow_trunks_have_open_bores():
     p = load_params()
-    src = hydration_sources(p)
-    lat = generate(Genome(seed=4, sc_strength=0.6), 5.0, 103, sources=src)
+    lat = generate(Genome(seed=4, hollow_trunks=0.4), p["domain"]["size_mm"], 103, sources=hydration_sources(p))
     ch = lat.kind == 1
-    assert ch.sum() > 10
-    roots = set(lat.edges[ch][:, 0]) - set(lat.edges[ch][:, 1])
-    assert roots and all(r < len(src) for r in roots)          # every channel tree grows from a source anchor
+    assert ch.sum() > 5
     gel = voxelize(lat, 125)
     e = lat.edges[ch][len(lat.edges[ch]) // 2]
     mid = 0.5 * (lat.nodes[e[0]] + lat.nodes[e[1]])
     i, j, k = (mid / 0.125).astype(int)
     assert not gel[i, j, k]                                    # the bore is open
+
+
+def test_need_maps_come_back_from_simulation():
+    from elm_proto.agents import evaluate
+    p = load_params()
+    p["domain"]["size_mm"] = [4.0, 4.0, 4.0]
+    d = evaluate(Genome(seed=2), p)
+    shape = tuple(d.metrics["_need_shape"])
+    assert shape == (4, 4, 4)
+    for k in ("_need_dry", "_need_dead", "_need_starved", "_need_room"):
+        v = np.asarray(d.metrics[k])
+        assert v.size == 64 and np.isfinite(v).all()

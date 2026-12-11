@@ -17,8 +17,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from elm_proto.export import gel_to_stl  # noqa: E402
 from elm_proto.optimizer import OBJECTIVES  # noqa: E402
+from elm_proto.agents import evaluate  # noqa: E402
 from elm_proto.lattice import Genome, generate, voxelize  # noqa: E402
-from elm_proto.params import hydration_sources, load_params, organism  # noqa: E402
+from elm_proto.params import domain_size, hydration_sources, load_params, organism  # noqa: E402
 
 # ---------------------------------------------------------------- MORPHXGEN tokens
 BG, BG_DEEP, RAISE = "#f2f1ed", "#e7e6e1", "#fafaf8"
@@ -31,6 +32,7 @@ RAMP_SCALE = [[i / 8, c] for i, c in enumerate(RAMP)]
 HOT_SCALE = [[i / 4, c] for i, c in enumerate(RAMP[4:])]   # void -> blush, for 0..1 quantities
 COOL = RAMP[1]
 STRUT_COLORS = [RAMP[1], RAMP[2], RAMP[6], RAMP[7], RAMP[8]]  # thin (cool) -> thick (hot)
+METRIC_SCALE = [[0, RAMP[2]], [0.35, RAMP[6]], [0.7, RAMP[7]], [1, RAMP[8]]]  # low indigo -> high blush, visible on void
 CHANNEL_COLOR = RAMP[0]
 OBJ_COLORS = dict(zip(OBJECTIVES, [RAMP[1], RAMP[0], RAMP[7], RAMP[8], RAMP[6]]))
 OBJ_LABEL = {"hydration": "Hydration", "nutrient": "Nutrient", "livability": "Livability", "growth": "Growth", "swelling": "Swelling"}
@@ -84,61 +86,107 @@ def _lines(P, e, axes=(0, 1, 2)):
     return [np.column_stack([P[e[:, 0], a], P[e[:, 1], a], np.full(len(e), np.nan)]).ravel() for a in axes]
 
 
-def lattice_figure(lat, height=640, title=None):
-    """3D view: background struts banded by radius, hollow channels, source points."""
+METRIC_FIELDS = {"radius": None, "hydration": "hydration", "nutrient": "nutrient",
+                 "livability": "livability", "growth": "growth"}
+METRIC_TITLES = {"radius": "strut radius (µm)", "hydration": "water held while drying (share of full)",
+                 "nutrient": "nutrient at the end (C / C at source)", "livability": "livability (share of target time)",
+                 "growth": "growth zone share"}
+
+
+def strut_values(lat, field, voxel_um):
+    """Average a voxel field along each strut (5 samples, gel voxels only)."""
+    from scipy import ndimage
+    h = voxel_um / 1000
+    mask = np.isfinite(field).astype(np.float32)
+    num = ndimage.uniform_filter(np.nan_to_num(field).astype(np.float32) * mask, 5)
+    den = ndimage.uniform_filter(mask, 5)
+    field = np.where(den > 1e-6, num / np.maximum(den, 1e-6), np.nan)   # hollow bores read their wall
+    a, b = lat.nodes[lat.edges[:, 0]], lat.nodes[lat.edges[:, 1]]
+    vals = []
+    for t in (0.1, 0.3, 0.5, 0.7, 0.9):
+        P = a + t * (b - a)
+        idx = [np.clip((P[:, k] / h).astype(int), 0, field.shape[k] - 1) for k in range(3)]
+        vals.append(field[idx[0], idx[1], idx[2]])
+    v = np.nanmean(np.stack(vals), axis=0)
+    return np.nan_to_num(v, nan=0.0)
+
+
+def lattice_figure(lat, height=640, title=None, values=None, metric="radius"):
+    """3D view. Struts banded by radius (width); colour = radius, or a simulated metric."""
     fig = go.Figure()
     kind = lat.kind if lat.kind is not None else np.zeros(len(lat.edges), int)
-    bg = kind == 0
-    r = lat.radii[bg]
-    bins = np.quantile(r, np.linspace(0, 1, 6))
-    for i in range(5):
-        sel = (r >= bins[i]) & (r <= bins[i + 1]) if i == 4 else (r >= bins[i]) & (r < bins[i + 1])
+    r = lat.radii
+    bins = np.linspace(r.min(), r.max() + 1e-6, 4)
+    for i in range(3):
+        sel = (r >= bins[i]) & (r <= bins[i + 1]) if i == 2 else (r >= bins[i]) & (r < bins[i + 1])
+        sel &= kind == 0
         if not sel.any():
             continue
-        xs, ys, zs = _lines(lat.nodes, lat.edges[bg][sel])
-        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=dict(color=STRUT_COLORS[i], width=2 + 2.2 * i),
-                                   name=f"r {bins[i]:.0f}–{bins[i+1]:.0f} µm", hoverinfo="skip"))
-    if (~bg).any():
-        xs, ys, zs = _lines(lat.nodes, lat.edges[~bg])
-        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=dict(color=CHANNEL_COLOR, width=7),
-                                   name="capillary channels", hoverinfo="skip"))
+        xs, ys, zs = _lines(lat.nodes, lat.edges[sel])
+        if values is None:
+            line = dict(color=STRUT_COLORS[[0, 2, 4][i]], width=2 + 3 * i)
+        else:
+            c = np.repeat(values[sel], 3)
+            line = dict(color=c, colorscale=METRIC_SCALE, cmin=0, cmax=1, width=2 + 3 * i,
+                        showscale=i == 0, colorbar=dict(title=dict(text=metric, font=dict(color=BG)),
+                                                        tickfont=dict(color=BG)))
+        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=line, hoverinfo="skip",
+                                   name=f"r {bins[i]:.0f}–{bins[i+1]:.0f} µm"))
+    if (kind == 1).any():
+        xs, ys, zs = _lines(lat.nodes, lat.edges[kind == 1])
+        line = dict(color=CHANNEL_COLOR, width=9) if values is None else \
+            dict(color=np.repeat(values[kind == 1], 3), colorscale=METRIC_SCALE, cmin=0, cmax=1, width=9)
+        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=line,
+                                   name="hollow capillary trunks", hoverinfo="skip"))
     if lat.sources is not None and len(lat.sources):
         fig.add_trace(go.Scatter3d(x=lat.sources[:, 0], y=lat.sources[:, 1], z=np.zeros(len(lat.sources)),
                                    mode="markers", marker=dict(size=7, color=ACCENT, symbol="diamond"),
                                    name="hydration sources"))
     ax = dict(backgroundcolor=VOID, gridcolor="rgba(242,241,237,0.08)", color=BG)
     fig.update_scenes(xaxis=dict(ax, title="x mm"), yaxis=dict(ax, title="y mm"), zaxis=dict(ax, title="z mm"),
-                      aspectmode="cube", camera=dict(eye=dict(x=1.25, y=1.25, z=0.85)))
+                      aspectmode="data", camera=dict(eye=dict(x=1.6, y=0.9, z=0.7)))
     return void_layout(fig, height, title)
+
+
+def metric_picker(key):
+    return st.radio("Colour struts by", list(METRIC_FIELDS), horizontal=True, key=key,
+                    format_func=lambda k: k.capitalize())
+
+
+def metric_values(design, lat, metric, voxel_um):
+    if metric == "radius" or not design.fields:
+        return None
+    return strut_values(lat, design.fields[METRIC_FIELDS[metric]], voxel_um)
 
 
 def thumb_figure(lat):
     """Small side view (x–z projection) for the gallery."""
     fig = go.Figure()
     kind = lat.kind if lat.kind is not None else np.zeros(len(lat.edges), int)
-    for sel, color, w in [(kind == 0, RAMP[1], 1.2), (kind == 1, CHANNEL_COLOR, 2.4)]:
+    for sel, color, w in [(kind == 0, RAMP[1], 1.0), (kind == 1, CHANNEL_COLOR, 2.4)]:
         if sel.any():
-            xs, zs = _lines(lat.nodes, lat.edges[sel], axes=(0, 2))
+            xs, zs = _lines(lat.nodes, lat.edges[sel], axes=(1, 2))
             fig.add_trace(go.Scatter(x=xs, y=zs, mode="lines", line=dict(color=color, width=w), hoverinfo="skip"))
     if lat.sources is not None and len(lat.sources):
-        fig.add_trace(go.Scatter(x=lat.sources[:, 0], y=np.zeros(len(lat.sources)), mode="markers",
+        fig.add_trace(go.Scatter(x=lat.sources[:, 1], y=np.zeros(len(lat.sources)), mode="markers",
                                  marker=dict(size=8, color=ACCENT, symbol="diamond"), hoverinfo="skip"))
-    fig.update_layout(height=260, paper_bgcolor=VOID, plot_bgcolor=VOID, margin=dict(l=6, r=6, t=6, b=6), showlegend=False)
-    fig.update_xaxes(visible=False, range=[-0.1, lat.size_mm + 0.1])
-    fig.update_yaxes(visible=False, range=[-0.2, lat.size_mm + 0.1])
+    S = np.broadcast_to(np.asarray(lat.size_mm, float), (3,))
+    fig.update_layout(height=170, paper_bgcolor=VOID, plot_bgcolor=VOID, margin=dict(l=6, r=6, t=6, b=6), showlegend=False)
+    fig.update_xaxes(visible=False, range=[-0.1, S[1] + 0.1])
+    fig.update_yaxes(visible=False, range=[-0.2, S[2] + 0.1])
     return fig
 
 
 @st.cache_data(show_spinner=False, max_entries=400)
-def regen(genome_json: str, size_mm: float, min_r: float, sources_json: str):
+def regen(genome_json: str, size_json: str, min_r: float, sources_json: str, max_pore: float):
     g = Genome(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in json.loads(genome_json).items()})
-    return generate(g, size_mm, min_r, sources=np.asarray(json.loads(sources_json)))
+    return generate(g, json.loads(size_json), min_r, sources=np.asarray(json.loads(sources_json)), max_pore_um=max_pore)
 
 
 def regen_design(d, p_run):
-    return regen(json.dumps(d.genome.as_dict()), float(p_run["domain"]["size_mm"]),
+    return regen(json.dumps(d.genome.as_dict()), json.dumps(domain_size(p_run).tolist()),
                  float(p_run["printer"]["min_strut_diameter_um"]) / 2,
-                 json.dumps(hydration_sources(p_run).tolist()))
+                 json.dumps(hydration_sources(p_run).tolist()), float(p_run["printer"]["max_wicking_pore_um"]))
 
 
 def run_in_subprocess(p, workers, progress):
@@ -244,7 +292,11 @@ with sb.expander("Printer", expanded=False):
 
 with sb.expander("Domain and optimizer", expanded=True):
     d, o = p["domain"], p["optimizer"]
-    d["size_mm"] = st.slider("Cube size (mm)", 2.0, 10.0, float(d["size_mm"]), 0.5)
+    S0 = domain_size(p)
+    cx, cy, cz = st.columns(3)
+    d["size_mm"] = [cx.number_input("x (mm)", 2.0, 20.0, float(S0[0]), 0.5),
+                    cy.number_input("y (mm)", 2.0, 20.0, float(S0[1]), 0.5),
+                    cz.number_input("z (mm)", 2.0, 20.0, float(S0[2]), 0.5)]
     d["voxel_um"] = st.select_slider("Voxel (µm)", [100, 125, 150, 200], value=int(d["voxel_um"]))
     o["generations"] = st.slider("Generations", 1, 20, int(o["generations"]))
     o["elite"] = st.slider("Designs kept per generation", 2, 8, int(o["elite"]))
@@ -256,12 +308,13 @@ with sb.expander("Domain and optimizer", expanded=True):
 
 sb.download_button("Download these parameters (YAML)", yaml.safe_dump(p, sort_keys=False), "elm_params.yaml")
 
-n_vox = int(round(p["domain"]["size_mm"] * 1000 / p["domain"]["voxel_um"]))
+n_xyz = [int(round(L * 1000 / p["domain"]["voxel_um"])) for L in domain_size(p)]
+n_vox = float(np.prod(n_xyz)) ** (1 / 3)
 evals = int(p["optimizer"]["elite"] * (3 + 6.5 * p["optimizer"]["generations"]))
 c1, c2 = st.columns([1, 3])
 go_btn = c1.button("Run agents", type="primary", width="stretch")
-c2.markdown(f'<div class="mx-sub">{n_vox}³ voxels · about {evals} lattice evaluations · '
-            f'rough time {evals * (n_vox / 40) ** 3 * 5.5 / max(workers, 1) / 60:.1f} min</div>', unsafe_allow_html=True)
+c2.markdown(f'<div class="mx-sub">{n_xyz[0]}×{n_xyz[1]}×{n_xyz[2]} voxels · about {evals} lattice evaluations · '
+            f'rough time {evals * (n_vox / 40) ** 3 * 4.5 / max(workers, 1) / 60:.1f} min</div>', unsafe_allow_html=True)
 
 if go_btn:
     bar = st.progress(0.0, text="Starting agents")
@@ -271,11 +324,12 @@ if go_btn:
 
 res = st.session_state.get("res")
 if res is None:
-    st.markdown('<div class="mx-log">Set parameters on the left, then run the agents. Water and nutrient enter from '
-                'point sources on the base. Each generation the Hydration, Nutrient, Livability, Growth, Swelling and '
-                'Explorer agents each propose a new stochastic lattice from every lead design, steering Physarum flow '
-                'and capillary channels toward the regions that need them; the Printability agent repairs proposals; '
-                'the coordinator keeps the best printable balance.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="mx-log">Set parameters on the left, then run the agents. Every lattice is grown from the '
+                'hydration point sources on the base: branches reach for attractors placed where the design needs '
+                'material, fuse into loops, and thicken along the water paths. Each generation the Hydration, Nutrient, '
+                'Livability, Growth, Swelling and Explorer agents read the simulated fields of every lead design and '
+                'rewrite where the next growth should go; the Printability agent repairs proposals; the coordinator '
+                'keeps the best printable balance.</div>', unsafe_allow_html=True)
     st.stop()
 
 p_run = st.session_state["p"]
@@ -302,20 +356,17 @@ tab_lat, tab_gal, tab_fields, tab_curves, tab_agents, tab_front, tab_export = st
 
 with tab_lat:
     lat = best.lattice
-    st.plotly_chart(lattice_figure(lat, 640, "Winning lattice · struts banded by radius, channels pale, sources coral"),
-                    width="stretch", theme=None)
+    met = metric_picker("met_best")
+    vals = metric_values(best, lat, met, p_run["domain"]["voxel_um"])
+    st.plotly_chart(lattice_figure(lat, 680, f"Winning lattice · width = radius, colour = {METRIC_TITLES[met]}, "
+                                   "sources coral", vals, met), width="stretch", theme=None)
     g = best.genome
-    rf = " ".join(f"{x:+.2f}" for x in g.radius_field)
-    sf = " ".join(f"{x:+.2f}" for x in g.spacing_field)
-    st.markdown(f'<div class="mx-sub">Genome · spacing {g.spacing_mm:.2f} mm (z-grade {g.spacing_grad_z:+.2f}) · radius '
-                f'{g.radius_um:.0f} µm (z-grade {g.radius_grad_z:+.2f}, core-grade {g.radius_grad_core:+.2f}) · '
-                f'skin {g.skin_mm:.2f} mm at x{g.skin_density:.2f} spacing · node bulbs x{g.node_bulb:.2f} · '
-                f'vertical bias {g.aniso_z:.2f} · flow growth {g.flow_adapt:.2f} · connectivity {g.connectivity:.1f} · '
-                f'jitter {g.jitter:.2f} · channels {g.sc_strength:.2f} (bore {g.sc_radius_um:.0f} µm, reach '
-                f'{g.sc_influence_mm:.1f} mm, branching exponent {g.sc_pipe_exp:.1f}) · seed {g.seed} · from the {best.origin} agent<br>'
-                f'Channel demand by octant {" ".join(f"{x:.2f}" for x in g.demand_field)}<br>'
-                f'Regional radius grading (8 octants) {rf}<br>Regional spacing grading {sf}</div>',
-                unsafe_allow_html=True)
+    st.markdown(f'<div class="mx-sub">Growth genome · attractors {g.attractor_density:.1f}/mm³ (influence {g.influence_mm:.2f} mm, '
+                f'kill {g.kill_mm:.2f} mm) · step {g.step_mm:.2f} mm · tropism {g.tropism:+.2f} · height bias {g.height_bias:+.2f} · '
+                f'fusion within {g.link_mm:.2f} mm (x{g.link_per_node:.1f}) · tip radius {g.tip_radius_um:.0f} µm, branching exponent '
+                f'{g.pipe_exp:.2f}, cap {g.radius_cap_um:.0f} µm · hollow trunks {g.hollow_trunks:.2f} · flow growth {g.flow_adapt:.2f} · '
+                f'node bulbs x{g.node_bulb:.2f} · need-map weight {g.need_gain:.2f} · seed {g.seed} · from the {best.origin} agent<br>'
+                f'Regional demand (8 octants) {" ".join(f"{x:.2f}" for x in g.demand_field)}</div>', unsafe_allow_html=True)
 
 with tab_fields:
     F = best.fields
@@ -441,8 +492,16 @@ with tab_gal:
         st.markdown('<div class="mx-rule"></div>', unsafe_allow_html=True)
         a, b = st.columns([3, 2])
         lat_c = regen_design(chosen, p_run)
-        a.plotly_chart(lattice_figure(lat_c, 560, f"Lattice #{chosen.uid} · {chosen.origin} agent, generation {chosen.generation}"),
-                       width="stretch", theme=None, key="gal_big")
+        sims = st.session_state.setdefault("gal_sims", {})
+        met_g = a.radio("Colour struts by", list(METRIC_FIELDS), horizontal=True, key="met_gal",
+                        format_func=lambda k: k.capitalize())
+        if met_g != "radius" and chosen.uid not in sims and chosen.uid != best.uid:
+            with st.spinner("Simulating this lattice for its fields"):
+                sims[chosen.uid] = evaluate(chosen.genome, p_run, chosen.origin, chosen.generation, keep=True)
+        full_d = best if chosen.uid == best.uid else sims.get(chosen.uid, chosen)
+        vals_g = metric_values(full_d, lat_c, met_g, p_run["domain"]["voxel_um"])
+        a.plotly_chart(lattice_figure(lat_c, 560, f"Lattice #{chosen.uid} · {chosen.origin} agent, generation {chosen.generation}",
+                                      vals_g, met_g), width="stretch", theme=None, key="gal_big")
         mc = chosen.metrics
         b.markdown('<div class="mx-label">Scores</div>', unsafe_allow_html=True)
         b.dataframe(pd.DataFrame({"score": chosen.scores}), width="stretch")

@@ -37,17 +37,12 @@ def _eval_job(args):
 
 def random_genome(rng) -> Genome:
     vals = {k: float(rng.uniform(*BOUNDS[k])) for k in BOUNDS}
-    vals["radius_um"] = float(rng.uniform(110, 300))
-    vals["spacing_mm"] = float(rng.uniform(0.6, 1.4))
-    vals["skin_mm"] = float(rng.choice([0.0, rng.uniform(0.1, 0.6)]))
-    vals["skin_density"] = float(rng.uniform(0.6, 1.0))
-    vals["node_bulb"] = float(rng.uniform(1.0, 1.6))
-    vals["aniso_z"] = float(rng.uniform(0.8, 1.3))
+    vals["hollow_trunks"] = float(rng.choice([0.0, rng.uniform(0.05, 0.4)]))
     vals["flow_adapt"] = float(rng.choice([0.0, rng.uniform(0.2, 0.8)]))
-    vals["sc_strength"] = float(rng.choice([0.0, rng.uniform(0.2, 0.8)]))
+    vals["need_gain"] = 0.0
+    vals["node_bulb"] = float(rng.uniform(1.0, 1.5))
     for k, (lo, hi) in FIELD_BOUNDS.items():
-        mid = 0.5 * (lo + hi)
-        vals[k] = tuple(mid + (rng.uniform(lo, hi, N_REGIONS) - mid) * 0.4)
+        vals[k] = tuple(rng.uniform(lo, hi, N_REGIONS))
     return Genome(**vals, seed=int(rng.integers(1, 2**31 - 1))).clipped()
 
 

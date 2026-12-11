@@ -56,7 +56,7 @@ def _nudge_field(g: Genome, name: str, deltas, rng) -> Genome:
     return replace(g, **{name: tuple(new)}).clipped()
 
 
-def _worst_regions(values, k=2, low=True):
+def _worst_regions(values, k=2, low=True):  # noqa: unused helper kept for LLM agents
     v = np.asarray(values, float)
     order = np.argsort(v if low else -v)
     mask = np.zeros(N_REGIONS)
@@ -71,7 +71,8 @@ def _maybe_reseed(g: Genome, rng, p=0.5) -> Genome:
 # ---------------------------------------------------------------- evaluation
 def evaluate(genome: Genome, p: dict, origin: str = "", generation: int = 0, keep: bool = False) -> Design:
     dom, pr = p["domain"], p["printer"]
-    lat = generate(genome, dom["size_mm"], pr["min_strut_diameter_um"] / 2, sources=hydration_sources(p))
+    lat = generate(genome, dom["size_mm"], pr["min_strut_diameter_um"] / 2, sources=hydration_sources(p),
+                   max_pore_um=pr["max_wicking_pore_um"])
     gel = voxelize(lat, dom["voxel_um"])
     sim = simulate(gel, dom["voxel_um"], p, keep_fields=keep)
     m = dict(sim.metrics)
@@ -101,15 +102,33 @@ def objective_scores(m: dict, p: dict) -> dict:
             "swelling": float(max(swelling, 0.0))}
 
 
-def _demand(g: Genome, need, rng, gain=0.25) -> Genome:
-    """Stigmergy: write where the colony needs water or food into the demand field
-    that steers the space-colonization channels, and switch channels on."""
-    need = np.asarray(need, float)
-    need = (need - need.min()) / (np.ptp(need) + 1e-9)
-    g = _nudge_field(g, "demand_field", gain * (need - 0.5), rng)
-    if g.sc_strength < 0.15 or rng.random() < 0.5:
-        g = _nudge(g, rng, sc_strength=+0.12)
-    return g
+def _need(g: Genome, d: Design, key: str, rng, mix=0.5) -> Genome:
+    """Stigmergy: blend a simulated need map (1 mm cells) into the genome so the
+    next growth sends attractors, and so branches, where they are needed.
+    Also nudges the coarse per-region demand field the same way."""
+    m = d.metrics
+    new = np.asarray(m[key], float)
+    if np.ptp(new) > 1e-9:
+        new = (new - new.min()) / np.ptp(new)
+    shape = tuple(m["_need_shape"])
+    old = np.asarray(g.need_map, float) if g.need_map and tuple(g.need_shape) == shape else new
+    blended = (1 - mix) * old + mix * new
+    reg = _regional(new, shape)
+    g = replace(g, need_map=tuple(np.round(blended, 3)), need_shape=shape)
+    g = _nudge_field(g, "demand_field", 0.3 * (reg - reg.mean()), rng)
+    return _nudge(g, rng, need_gain=+0.12)
+
+
+def _regional(v, shape):
+    M = np.asarray(v, float).reshape(shape)
+    out = []
+    for i in (0, 1):
+        for j in (0, 1):
+            for k in (0, 1):
+                sl = tuple(slice(0, n // 2) if b == 0 else slice(n // 2, n) for n, b in zip(shape, (i, j, k)))
+                part = M[sl]
+                out.append(float(part.mean()) if part.size else 0.0)
+    return np.asarray(out)
 
 
 # ---------------------------------------------------------------- agents
@@ -158,21 +177,17 @@ class HydrationAgent:
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
-        dry = 1 - np.asarray(m["_oct_uptake"])
+        g = _need(g, d, "_need_dry", rng)        # grow toward the gel that dries out
         choice = rng.integers(4)
         if m["wicked_pore_fraction"] < 0.4 or choice == 0:
-            # pores too big to wick: tighten spacing where water does not arrive
-            g = _nudge_field(g, "spacing_field", -0.12 * _worst_regions(m["_oct_uptake"], k=3), rng)
-            g = _nudge(g, rng, aniso_z=+0.05)
+            # pores too open to wick: denser growth and more fusions
+            g = _nudge(g, rng, attractor_density=+0.08, link_mm=+0.06)
         elif choice == 1:
-            # route capillary channels from the sources to the driest regions
-            g = _demand(g, 1 - np.asarray(m["_oct_live"]), rng)
+            g = _nudge(g, rng, hollow_trunks=+0.10)   # hollow capillary trunks from the sources
         elif choice == 2:
-            # Physarum: thicken the struts that carry water away from the sources
-            g = _nudge(g, rng, flow_adapt=+0.12)
+            g = _nudge(g, rng, flow_adapt=+0.12)      # Physarum: thicken what carries water
         else:
-            # wider channel bores carry water further (Poiseuille)
-            g = _nudge(g, rng, sc_radius_um=+0.12, sc_pipe_exp=-0.1)
+            g = _nudge(g, rng, tropism=+0.08)         # climb: vertical wicking paths
         return _maybe_reseed(g, rng)
 
 
@@ -191,14 +206,12 @@ class NutrientAgent:
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
-        starved = _worst_regions(m["_oct_nutrient"], k=3)
+        g = _need(g, d, "_need_starved", rng)
         if m["nutrient_delivered_fraction"] < 0.95:
-            # starving cores: thinner struts there, more of them
-            g = _nudge_field(g, "radius_field", -0.12 * starved, rng)
-            g = _nudge_field(g, "spacing_field", -0.08 * starved, rng)
-            g = _nudge(g, rng, node_bulb=-0.06)
-        if rng.random() < 0.5:
-            g = _demand(g, 1 - np.asarray(m["_oct_nutrient"]) + 0.5 * (1 - np.asarray(m["_oct_live"])), rng)
+            # starving cores: thinner trunks and twigs, smaller bulbs
+            g = _nudge(g, rng, radius_cap_um=-0.08, tip_radius_um=-0.06, pipe_exp=+0.08, node_bulb=-0.06)
+        else:
+            g = _nudge(g, rng, hollow_trunks=+0.06, link_mm=+0.04)
         return _maybe_reseed(g, rng)
 
 
@@ -213,14 +226,10 @@ class SwellingAgent:
                 f"stress proxy {m['swelling_mismatch_stress_MPa']:.3f} MPa{flag}.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
-        # uneven swelling comes from thick-thin contrast: smooth the grading fields
-        # toward their mean and soften the global gradients and node bulbs
-        rf = np.asarray(g.radius_field); sf = np.asarray(g.spacing_field)
-        g = _nudge_field(g, "radius_field", -0.5 * (rf - rf.mean()), rng)
-        g = _nudge_field(g, "spacing_field", -0.5 * (sf - sf.mean()), rng)
-        g = _nudge(g, rng, radius_um=-0.03, node_bulb=-0.05,
-                   radius_grad_z=-0.3 * np.sign(g.radius_grad_z) * min(1, abs(g.radius_grad_z) * 3),
-                   radius_grad_core=-0.3 * np.sign(g.radius_grad_core) * min(1, abs(g.radius_grad_core) * 3))
+        # uneven swelling comes from thick-thin contrast: even out the radii
+        g = _nudge(g, rng, pipe_exp=+0.10, radius_cap_um=-0.08, node_bulb=-0.06, flow_adapt=-0.10)
+        dem = np.asarray(g.demand_field)
+        g = _nudge_field(g, "demand_field", -0.4 * (dem - dem.mean()), rng)
         return _maybe_reseed(g, rng)
 
 
@@ -240,30 +249,23 @@ class LivabilityAgent:
                 f"above a_w {self.org['aw_growth']} for the full target.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
-        m = d.metrics
-        dry = _worst_regions(m["_oct_live"], k=3, low=True)
+        g = _need(g, d, "_need_dead", rng, mix=0.6)
         if self.p["livability"].get("oxygen_limit") or self.org["oxygen"] == "aerobic":
-            # oxygen-limited: keep struts thin, shelter the interior with a denser skin
-            g = _nudge_field(g, "spacing_field", -0.10 * dry, rng)
-            g = _nudge(g, rng, skin_mm=+0.06, skin_density=-0.06)
+            # oxygen-limited: thin, open growth
+            g = _nudge(g, rng, tip_radius_um=-0.06, radius_cap_um=-0.06, node_bulb=-0.05)
             return _maybe_reseed(g, rng)
-        choice = rng.integers(4)
+        choice = rng.integers(3)
         if choice == 0:
-            # feed the dry regions directly with capillary channels
-            g = _demand(g, 1 - np.asarray(m["_oct_live"]), rng, gain=0.35)
+            g = _nudge(g, rng, link_mm=+0.08, link_per_node=+0.08)   # more loops = more water paths
         elif choice == 1:
-            # slow evaporation: denser skin lengthens the vapour path
-            g = _nudge(g, rng, skin_mm=+0.08, skin_density=-0.08)
-        elif choice == 2:
-            # tighter pores in dry regions so the medium wicks there
-            g = _nudge_field(g, "spacing_field", -0.10 * dry, rng)
+            g = _nudge(g, rng, node_bulb=+0.10)                       # water-holding joints
         else:
-            g = _nudge(g, rng, node_bulb=+0.10)
+            g = _nudge(g, rng, height_bias=-0.10)                     # keep material near the sources
         return _maybe_reseed(g, rng)
 
 
 class GrowthAgent:
-    """Wants room for the colony: more gel volume, as long as it stays wet and fed."""
+    """Wants room for the colony: more gel, placed where it would stay wet and fed."""
     name = "Growth"
     objective = "growth"
 
@@ -274,31 +276,24 @@ class GrowthAgent:
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
-        gel = np.asarray(m["_oct_gel"]); grow = np.asarray(m["_oct_growth"])
-        vol = max(gel.mean(), 1e-6)
-        live = np.asarray(m["_oct_live"])
-        # add gel where it would live (wet, fed) but is sparse; trim it where it dies
-        add = (live > np.median(live)) & (gel < np.median(gel))
-        cut = live < 0.3
-        g = _nudge_field(g, "radius_field", 0.10 * add - 0.08 * cut, rng)
+        g = _need(g, d, "_need_room", rng)       # open space where gel would live
         if m["growth_volume_fraction"] > 0.8 * m["gel_volume_fraction"]:
             # nearly all gel is alive: grow the colony's home
-            g = _nudge(g, rng, radius_um=+0.05, spacing_mm=-0.03)
+            g = _nudge(g, rng, attractor_density=+0.08, tip_radius_um=+0.05, kill_mm=-0.04)
         else:
-            g = _nudge(g, rng, spacing_mm=+0.02)
-        del vol, grow
+            g = _nudge(g, rng, attractor_density=-0.04)
         return _maybe_reseed(g, rng)
 
 
 class ExplorerAgent:
-    """Stochastic exploration: random gene jumps, random regional grading, fresh seeds."""
+    """Stochastic exploration: random gene jumps, a random demand field, fresh seeds."""
     name = "Explorer"
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
-        keys = rng.choice(list(BOUNDS), size=2, replace=False)
+        keys = rng.choice(list(BOUNDS), size=3, replace=False)
         g = _nudge(g, rng, **{k: rng.normal(0, 0.15) for k in keys})
         if rng.random() < 0.5:
-            g = _nudge_field(g, str(rng.choice(list(FIELD_BOUNDS))), rng.normal(0, 0.15, N_REGIONS), rng)
+            g = _nudge_field(g, "demand_field", rng.normal(0, 0.2, N_REGIONS), rng)
         return _maybe_reseed(g, rng, p=1.0)
 
 
@@ -311,6 +306,13 @@ class BreederAgent:
         for k in FIELD_BOUNDS:
             take = rng.random(N_REGIONS) < 0.5
             vals[k] = tuple(np.where(take, getattr(a, k), getattr(b, k)))
+        if a.need_map and b.need_map and tuple(a.need_shape) == tuple(b.need_shape):
+            t = rng.random()
+            vals["need_map"] = tuple(np.round(t * np.asarray(a.need_map) + (1 - t) * np.asarray(b.need_map), 3))
+            vals["need_shape"] = a.need_shape
+        else:
+            src = a if a.need_map else b
+            vals["need_map"], vals["need_shape"] = src.need_map, src.need_shape
         vals["seed"] = int(rng.integers(1, 2**31 - 1))
         return replace(a, **vals).clipped()
 
@@ -362,15 +364,10 @@ class PrintabilityAgent:
             return g.clipped()
         m = d.metrics
         if m.get("max_pore_um", 0) > d_max(d):
-            g = _nudge(g, rng, spacing_mm=-0.06, radius_um=+0.03)
+            g = _nudge(g, rng, attractor_density=+0.06, kill_mm=-0.04, link_mm=+0.04)
         if m.get("narrow_void_fraction", 0) > 0.15 or m.get("sealed_void_fraction", 0) > 0.005:
-            # too-tight space: loosen the skin first, then the whole lattice
-            if g.skin_mm > 0.05 and g.skin_density < 0.9:
-                g = _nudge(g, rng, skin_density=+0.10)
-            else:
-                g = _nudge(g, rng, jitter=-0.1, spacing_mm=+0.03)
-        if m.get("connected_fraction", 1) < 0.98:
-            g = _nudge(g, rng, connectivity=+0.15)
+            # too-tight space: fewer fusions, sparser growth, smaller joints
+            g = _nudge(g, rng, kill_mm=+0.06, link_per_node=-0.08, node_bulb=-0.06)
         return g.clipped()
 
 

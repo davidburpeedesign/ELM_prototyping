@@ -17,7 +17,7 @@ hydration:
   drying_hours: 6.0            # livability phase: sources keep feeding while the air dries the part
   allowable_swelling_stress_MPa: 0.15   # GUESS
   sources:                     # hydration point sources on the base (wet pads / wicks)
-    count: 5
+    count: 8
     radius_um: 500              # GUESS wetted spot of a wick or drop under the part
     seed: 3
     wicking: true              # medium wicks from the sources through connected fine pores
@@ -70,7 +70,7 @@ printer:                       # PUB Sun et al. 2025, Anycubic Photon Mono X 6K
   min_gap_um: 206
   max_wicking_pore_um: 1000
 domain:
-  size_mm: 5.0
+  size_mm: [5.0, 10.0, 5.0]   # x, y (long side of the base), z (height)
   voxel_um: 125                # coarse voxel for optimization speed
 optimizer:
   generations: 6

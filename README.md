@@ -5,7 +5,8 @@ One interface that runs a team of agents to design **stochastic, graded beam-and
 voxelized and simulated with water and nutrient fed from **point hydration sources** on its base, scored for
 **hydration**, **nutrient delivery**, **livability** and **growth volume** of the chosen organism (with even
 **swelling** as a guardrail), checked for **printability**, and the agents iterate toward the best printable
-balance. Every lattice the agents generate can be browsed in the **Gallery** tab.
+balance. Every lattice the agents generate can be browsed in the **Gallery** tab, and struts can be coloured by
+hydration, nutrient, livability or growth.
 
 All material, hydration, livability and printer numbers are provisional defaults from the project research
 (`config/defaults.yaml`, each tagged PUB / DERIVED / GUESS). Replace them with prototype measurements as they
@@ -27,8 +28,8 @@ uv run python -m elm_proto.cli --generations 6 --out runs/demo
 uv run pytest                        # physics and generator tests
 ```
 
-A default run (5 mm cube, 125 um voxels, 6 generations) evaluates about 170 lattices and takes about
-5 minutes on a laptop CPU with 3 workers.
+A default run (5 x 10 x 5 mm, 125 um voxels, 6 generations) evaluates about 170 lattices and takes about
+6 to 9 minutes on a laptop CPU with 3 to 4 workers.
 
 ## The agents
 
@@ -45,22 +46,26 @@ A default run (5 mm cube, 125 um voxels, 6 generations) evaluates about 170 latt
 | Breeder | Two lead designs | Crossover, gene by gene and region by region |
 | Coordinator | Your objective weights | Keeps the designs with the best weighted, printable balance; widens the mutation size when the search stalls; records the trade-off front |
 
-Each lattice comes from a genome:
+There is no pre-made or random base network. Every lattice is **grown** from the hydration point
+sources on the base:
 
-- node spacing and strut radius, with vertical and core-to-skin gradients
-- per-region grading: one radius and one spacing coefficient for each of the 8 octants, blended smoothly
-- a denser outer skin (thickness and density) on the sides and top; the base stays open for wicking
-- node bulbs (spheres at joints that act as small water reservoirs)
-- a vertical bias for strut direction
-- Physarum-style flow growth: radii adapt to carry water from the hydration sources to the evaporating surfaces,
-  with total gel volume held constant (after Tero et al. 2010)
-- capillary channels: hollow printed tubes (open bore, printable wall) grown from the hydration sources by
-  space colonization (Runions et al. 2007) toward attractors sampled from a per-octant demand field that the
-  Hydration, Nutrient and Livability agents write (stigmergy); bores branch by a Murray-style law
-- connectivity, irregularity and a random seed
+1. Attractor points are scattered where the design needs material. Their density follows a coarse
+   per-region demand field and a finer 1 mm need map; both are written by the agents from the simulated
+   hydration, nutrient, livability and growth fields of the lead designs (stigmergy).
+2. Branches grow out of the source points by space colonization (Runions et al. 2007): each tip steps toward
+   the attractors that pull on it, with an optional climbing bias (tropism).
+3. Any gap wider than the printer's largest allowed pore seeds new attractors, and growth fills it.
+4. Tips fuse with nearby branches of other lineages (anastomosis), which closes loops and turns the trees
+   into a lattice.
+5. Radii follow a Murray-style pipe law from the number of tips each branch feeds, can then adapt to water
+   flow from the sources (Physarum, Tero et al. 2010), and the most-fed trunks can be printed as hollow
+   capillaries (open bore, printable wall).
 
-Nodes are placed by variable-density Poisson-disc sampling, struts come from a pruned (optionally
-anisotropic) Delaunay graph, and the result is voxelized for simulation.
+Growth genome: attractor density, influence and kill distances, step, tropism, height bias, fusion distance
+and count, tip radius, branching exponent, trunk radius cap, hollow-trunk share, flow adaptation, node bulbs,
+need-map weight, regional demand, need map, seed.
+
+The default domain is 5 x 10 x 5 mm (x, y, z) with 8 sources spread over the 5 x 10 mm base.
 
 ## Model, in brief (tier 1, prototype)
 

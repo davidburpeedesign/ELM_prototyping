@@ -184,28 +184,56 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
     t_hist, up_hist, nut_hist = [], [], []
     strain_lin_max_sd = 0.0
     w_rep = None
+    # compact solver: only gel voxels, 6-neighbour table (pad index = ng for non-gel)
+    G = np.flatnonzero(gel.ravel())
+    ng = len(G)
+    pos = np.full(gel.size, ng, np.int64)
+    pos[G] = np.arange(ng)
+    coords = np.unravel_index(G, gel.shape)
+    NB = np.empty((ng, 6), np.int64)
+    c = 0
+    for ax in AXES:
+        for st in (1, -1):
+            cc = [x.copy() for x in coords]
+            cc[ax] = cc[ax] + st
+            inside = (cc[ax] >= 0) & (cc[ax] < gel.shape[ax])
+            cc[ax] = np.clip(cc[ax], 0, gel.shape[ax] - 1)
+            NB[:, c] = np.where(inside, pos[np.ravel_multi_index(cc, gel.shape)], ng)
+            c += 1
+    nn = (NB < ng).sum(1).astype(np.float32)
+
+    def lap(v):
+        return np.append(v, np.float32(0))[NB].sum(1) - nn * v
+
+    def full(v, fill=0.0):
+        out = np.full(gel.size, fill, np.float32)
+        out[G] = v
+        return out.reshape(gel.shape)
+
+    nw = n_wet.ravel()[G].astype(np.float32)
+    wv_ = np.full(ng, w0, np.float32)
+    Cv = np.zeros(ng, np.float32)
+    w_rep_v = None
     for s in range(steps + 1):
         t = s * dt
         if s % rec_every == 0 or s == steps:
             t_hist.append(t / 60)
-            up_hist.append(float((w[gel].mean() - w0) / (weq - w0)))
-            nut_hist.append(float((C[gel] >= Kh).mean()))
-            ev = mat.volumetric_strain(w[gel])
-            el = np.cbrt(1 + ev) - 1
+            up_hist.append(float((wv_.mean() - w0) / (weq - w0)))
+            nut_hist.append(float((Cv >= Kh).mean()))
+            el = np.cbrt(1 + mat.volumetric_strain(wv_)) - 1
             strain_lin_max_sd = max(strain_lin_max_sd, float(np.percentile(np.abs(el - el.mean()), 95)))
-        if w_rep is None and t >= t_rep:
-            w_rep = w.copy()
+        if w_rep_v is None and t >= t_rep:
+            w_rep_v = wv_.copy()
         if s == steps:
             break
-        lap = np.zeros_like(w); lapc = np.zeros_like(w)
-        for ax, st, nb in nbs:
-            lap += nb * (_shift(w, ax, st) - w)
-            lapc += nb * (_shift(C, ax, st) - C)
-        w = np.where(gel, (w + lam * lap + 2 * lam * n_wet * weq) / (1 + 2 * lam * n_wet), 0)
-        active = mat.water_activity(w) >= aw_g
-        uptake = q_vol * C / (Kh + C + 1e-12) * active
-        C = np.where(gel, (C + lamn * lapc + 2 * lamn * n_wet * C0 - uptake * dt) / (1 + 2 * lamn * n_wet), 0)
-        C = np.clip(C, 0, None)
+        lw, lc = lap(wv_), lap(Cv)
+        wv_ = (wv_ + lam * lw + 2 * lam * nw * weq) / (1 + 2 * lam * nw)
+        active = mat.water_activity(wv_) >= aw_g
+        uptake = q_vol * Cv / (Kh + Cv + 1e-12) * active
+        Cv = np.clip((Cv + lamn * lc + 2 * lamn * nw * C0 - uptake * dt) / (1 + 2 * lamn * nw), 0, None).astype(np.float32)
+    w = full(wv_)
+    C = full(Cv)
+    w_rep = full(w_rep_v) if w_rep_v is not None else None
     if w_rep is None:
         w_rep = w.copy()
     t_arr, u_arr = np.array(t_hist), np.array(up_hist)
@@ -249,30 +277,32 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
     evap_coeff = np.float32(float(hyd["h_mass_m_s"]) * csat / (RHO_WATER * h))
     t_dry = hyd["drying_hours"] * 3600
     steps_d = int(np.ceil(t_dry / dt))
-    above = np.zeros_like(w)
-    hyd_acc = np.zeros_like(w)
-    wd = w.copy()
-    Cd = C.copy()
+    nf = n_feed.ravel()[G].astype(np.float32)
+    fo = face_open.ravel()[G].astype(np.float32)
+    above = np.zeros(ng, np.float32)
+    hyd_acc = np.zeros(ng, np.float32)
+    wd = wv_.copy()
+    Cd = Cv.copy()
     dry_t, dry_aw, dry_live = [], [], []
     rec_d = max(1, steps_d // 60)
     for s in range(steps_d):
         aw = mat.water_activity(wd)
         if s % rec_d == 0:
-            dry_t.append(s * dt / 3600); dry_aw.append(float(aw[gel].mean()))
-            dry_live.append(float((aw[gel] >= aw_g).mean()))
-        ok = (aw >= aw_g) * g
+            dry_t.append(s * dt / 3600); dry_aw.append(float(aw.mean()))
+            dry_live.append(float((aw >= aw_g).mean()))
+        ok = (aw >= aw_g).astype(np.float32)
         above += ok * dt
         hyd_acc += np.clip((wd - w0) / (weq - w0), 0, 1) * dt
-        lap = np.zeros_like(wd); lapc = np.zeros_like(wd)
-        for ax, st, nb in nbs:
-            lap += nb * (_shift(wd, ax, st) - wd)
-            lapc += nb * (_shift(Cd, ax, st) - Cd)
+        lw, lc = lap(wd), lap(Cd)
         cons = q_vol * Cd / (Kh + Cd + 1e-12) * ok
-        Cd = np.clip(np.where(gel, (Cd + lamn * lapc + 2 * lamn * n_feed * C0 - cons * dt) / (1 + 2 * lamn * n_feed), 0), 0, None)
-        evap = evap_coeff * face_open * np.clip(aw - rh, 0, None)
-        wd = (wd + lam * lap - evap * dt + 2 * lam * n_feed * weq) / (1 + 2 * lam * n_feed)
-        wd = np.clip(wd * g, 0.0, 1.0)
-    hydration_retained = float((hyd_acc[gel] / max(steps_d * dt, 1)).mean())
+        Cd = np.clip((Cd + lamn * lc + 2 * lamn * nf * C0 - cons * dt) / (1 + 2 * lamn * nf), 0, None).astype(np.float32)
+        evap = evap_coeff * fo * np.clip(aw - rh, 0, None)
+        wd = np.clip((wd + lam * lw - evap * dt + 2 * lam * nf * weq) / (1 + 2 * lam * nf), 0.0, 1.0).astype(np.float32)
+    hyd_field = full(hyd_acc / max(steps_d * dt, 1))
+    above = full(above)
+    wd = full(wd)
+    Cd = full(Cd)
+    hydration_retained = float(hyd_field[gel].mean())
     aw_late = mat.water_activity(wd)
     nutrient_late = gel & (Cd >= Kh)
     if q_vol == 0:
@@ -301,7 +331,36 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         oct["nutrient"].append(float(nutrient_late[mk].mean()) if mk.any() else 0.0)
         oct["growth"].append(float(grow[mk].sum() * vox_mm3))
 
+    # ---------- coarse need maps (1 mm cells) that steer the next growth ----------
+    from .lattice import NEED_CELL_MM
+    cell = max(1, int(round(NEED_CELL_MM * 1000 / voxel_um)))
+    cshape = tuple(max(1, n // cell) for n in gel.shape)
+
+    def coarse(v, weight):
+        sl = tuple(slice(0, cs * cell) for cs in cshape)
+        rs = []
+        for a in (v * weight, weight):
+            a = a[sl].reshape(cshape[0], cell, cshape[1], cell, cshape[2], cell).sum((1, 3, 5))
+            rs.append(a)
+        return rs
+
+    gw = gel.astype(np.float32)
+    live_c, n_c = coarse(np.nan_to_num(live_score).astype(np.float32), gw)
+    hyd_c, _ = coarse(np.nan_to_num(hyd_field).astype(np.float32), gw)
+    nut_c, _ = coarse(nutrient_late.astype(np.float32), gw)
+    has = n_c > 0
+    if has.any():
+        _, near = ndimage.distance_transform_edt(~has, return_indices=True)
+        fill = lambda a: np.where(has, a / np.maximum(n_c, 1), (a / np.maximum(n_c, 1))[tuple(near)])
+        live_c, hyd_c, nut_c = fill(live_c), fill(hyd_c), fill(nut_c)
+    room_c = 1 - n_c / cell**3
+
     metrics = {
+        "_need_shape": list(cshape),
+        "_need_dry": (1 - hyd_c).ravel().round(3).tolist(),
+        "_need_dead": (1 - live_c).ravel().round(3).tolist(),
+        "_need_starved": (1 - nut_c).ravel().round(3).tolist(),
+        "_need_room": (room_c * live_c).ravel().round(3).tolist(),
         "_oct_uptake": oct["uptake"], "_oct_live": oct["live"], "_oct_gel": oct["gel"],
         "_oct_nutrient": oct["nutrient"], "_oct_growth": oct["growth"],
         "gel_volume_fraction": ngel / gel.size,
@@ -332,6 +391,7 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         fields = {"progress_report": prog_end.astype(np.float32),
                   "livability": np.where(gel, live_score, np.nan).astype(np.float32),
                   "nutrient": np.where(gel, Cd / C0, np.nan).astype(np.float32),
+                  "hydration": np.where(gel, hyd_field, np.nan).astype(np.float32),
                   "growth": np.where(gel, grow.astype(np.float32), np.nan).astype(np.float32),
                   "wet_void": wet_void,
                   "supply": supply,
