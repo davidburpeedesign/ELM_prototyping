@@ -76,3 +76,27 @@ class Material:
 
         phi = np.clip(1.0 - w, 1e-4, 1.0)
         return self.phi_print / phi - 1.0
+
+
+def organism(p: dict) -> dict:
+    """The selected organism's parameters (preset, with any overrides in p['livability'])."""
+    name = p["livability"]["organism"]
+    base = dict(p.get("organisms", {}).get(name, next(iter(p.get("organisms", {}).values()), {})))
+    for k in ("aw_growth", "aw_survival", "oxygen_depth_um", "cell_loading_per_mL", "uptake_mol_per_cell_s", "K_half_mol_m3", "oxygen"):
+        if k in p["livability"]:
+            base[k] = p["livability"][k]
+    base["name"] = name
+    return base
+
+
+def hydration_sources(p: dict):
+    """Random hydration point sources on the base: (n, 2) array of x, y in mm."""
+    import numpy as np
+
+    src = p["hydration"].get("sources", {})
+    n = int(src.get("count", 0))
+    if n <= 0:
+        return np.zeros((0, 2))
+    L = float(p["domain"]["size_mm"])
+    rng = np.random.default_rng(int(src.get("seed", 0)))
+    return rng.uniform(0.1 * L, 0.9 * L, size=(n, 2))

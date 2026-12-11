@@ -22,8 +22,13 @@ BOUNDS = {
     "node_bulb": (1.0, 2.2),          # node sphere radius / thickest strut at that node (water reservoirs)
     "aniso_z": (0.6, 1.6),            # >1 prefers vertical struts (wicking paths), <1 horizontal
     "flow_adapt": (0.0, 1.0),         # Physarum-style growth: 0 = off, 1 = radii fully set by water flow
+    # space-colonization channels (Runions et al. 2007) grown from the hydration sources
+    "sc_strength": (0.0, 1.0),        # 0 = off; sets how many demand attractors the channels chase
+    "sc_radius_um": (103.0, 190.0),   # open bore radius of a capillary channel at its tips
+    "sc_influence_mm": (0.8, 3.0),    # how far an attractor can pull a channel tip
+    "sc_pipe_exp": (2.0, 3.0),        # Murray-style branching: r_parent^n = sum r_child^n
 }
-FIELD_BOUNDS = {"radius_field": (-0.5, 0.5), "spacing_field": (-0.35, 0.35)}
+FIELD_BOUNDS = {"radius_field": (-0.5, 0.5), "spacing_field": (-0.35, 0.35), "demand_field": (0.0, 1.0)}
 N_REGIONS = 8  # octants: index = 4*ix + 2*iy + iz, each 0 (low) or 1 (high)
 
 
@@ -41,9 +46,14 @@ class Genome:
     node_bulb: float = 1.0
     aniso_z: float = 1.0
     flow_adapt: float = 0.0
+    sc_strength: float = 0.0
+    sc_radius_um: float = 120.0
+    sc_influence_mm: float = 1.5
+    sc_pipe_exp: float = 2.5
     # per-region grading: one multiplier offset per octant, blended smoothly between octants
     radius_field: tuple = (0.0,) * N_REGIONS
     spacing_field: tuple = (0.0,) * N_REGIONS
+    demand_field: tuple = (0.5,) * N_REGIONS   # where channels should reach (written by agents)
     seed: int = 0
 
     def clipped(self) -> "Genome":
@@ -54,7 +64,8 @@ class Genome:
 
     def as_dict(self) -> dict:
         d = asdict(self)
-        d["radius_field"] = list(d["radius_field"]); d["spacing_field"] = list(d["spacing_field"])
+        for k in FIELD_BOUNDS:
+            d[k] = list(d[k])
         return d
 
 
@@ -65,6 +76,9 @@ class Lattice:
     radii: np.ndarray   # (m,) um
     size_mm: float
     node_radii: np.ndarray | None = None  # (n,) um, node spheres
+    kind: np.ndarray | None = None        # (m,) 0 = background strut, 1 = hollow capillary channel (radius = bore)
+    wall_um: float = 206.0                # channel wall thickness (printable minimum feature)
+    sources: np.ndarray | None = None     # (k, 2) mm hydration points on the base
 
     def to_json(self) -> dict:
         out = {
@@ -74,6 +88,10 @@ class Lattice:
             "edges": self.edges.tolist(),
             "radii_um": self.radii.round(2).tolist(),
         }
+        if self.kind is not None:
+            out["edge_kind"] = self.kind.tolist()
+        if self.sources is not None:
+            out["hydration_sources_mm"] = self.sources.round(4).tolist()
         if self.node_radii is not None:
             out["node_radii_um"] = self.node_radii.round(2).tolist()
         return out
@@ -131,10 +149,13 @@ def local_radius(g: Genome, p: np.ndarray, size: float) -> np.ndarray:
             * field_multiplier(g.radius_field, p, size))
 
 
-def generate(g: Genome, size_mm: float, min_radius_um: float) -> Lattice:
+def generate(g: Genome, size_mm: float, min_radius_um: float, sources=None) -> Lattice:
     """Variable-density Poisson-disc nodes, Delaunay struts pruned to a target
-    connectivity, then reconnected so the lattice is one printable piece."""
+    connectivity, then reconnected so the lattice is one printable piece.
+    With hydration `sources` (k x 2, mm), the lattice is anchored on them, Physarum
+    flow starts there, and space-colonization channels grow out of them."""
     rng = np.random.default_rng(g.seed)
+    src = None if sources is None or len(sources) == 0 else np.asarray(sources, float)
     # 1. nodes by dart throwing with a position-dependent exclusion radius
     excl_frac = 0.85 - 0.45 * g.jitter
     est = int(3 * (size_mm / max(g.spacing_mm * (1 - abs(g.spacing_grad_z)) * 0.65 * min(1, g.skin_density + 0.2), 0.2)) ** 3) + 200
@@ -142,7 +163,12 @@ def generate(g: Genome, size_mm: float, min_radius_um: float) -> Lattice:
     excl = excl_frac * local_spacing(g, cand, size_mm)
     pts: list[np.ndarray] = []
     pts_r: list[float] = []
-    tree_pts = np.empty((0, 3))
+    if src is not None:   # anchor nodes sitting on the source pads
+        for x, y in src:
+            c = np.array([x, y, 0.12])
+            pts.append(c)
+            pts_r.append(float(0.6 * local_spacing(g, c[None], size_mm)[0]))
+    tree_pts = np.asarray(pts) if pts else np.empty((0, 3))
     for i in range(len(cand)):
         c = cand[i]
         if len(pts):
@@ -202,16 +228,97 @@ def generate(g: Genome, size_mm: float, min_radius_um: float) -> Lattice:
     mid = 0.5 * (nodes[e[:, 0]] + nodes[e[:, 1]])
     r = np.maximum(local_radius(g, mid, size_mm), min_radius_um)
     if g.flow_adapt > 0.01:
-        r_flow = physarum_radii(nodes, e, r, size_mm, local_spacing(g, nodes, size_mm), min_radius_um)
+        r_flow = physarum_radii(nodes, e, r, size_mm, local_spacing(g, nodes, size_mm), min_radius_um,
+                                src_idx=None if src is None else np.arange(len(src)))
         r = (1 - g.flow_adapt) * r + g.flow_adapt * r_flow
     node_r = np.zeros(len(nodes))
     np.maximum.at(node_r, e[:, 0], r)
     np.maximum.at(node_r, e[:, 1], r)
     node_r = node_r * g.node_bulb
-    return Lattice(nodes=nodes, edges=e.astype(int), radii=r, size_mm=size_mm, node_radii=node_r)
+    kind = np.zeros(len(e), int)
+    e = e.astype(int)
+    # 5. space-colonization channels from the sources toward demand
+    if src is not None and g.sc_strength > 0.02:
+        cn, ce, cr = space_colonization(g, src, size_mm, min_radius_um, rng)
+        if len(ce):
+            off = len(nodes)
+            # channel roots coincide with the anchor nodes (first len(src) nodes)
+            ce = np.where(ce < len(src), ce, ce - len(src) + off)
+            nodes = np.vstack([nodes, cn[len(src):]])
+            e = np.vstack([e, ce])
+            r = np.concatenate([r, cr])
+            nr = np.zeros(len(nodes))
+            nr[: len(node_r)] = node_r
+            np.maximum.at(nr, ce[:, 1], cr + 2 * min_radius_um)   # channel joints: outer wall
+            node_r = nr
+            kind = np.concatenate([kind, np.ones(len(ce), int)])
+    return Lattice(nodes=nodes, edges=e, radii=r, size_mm=size_mm, node_radii=node_r, kind=kind,
+                   sources=src, wall_um=2 * min_radius_um)
 
 
-def physarum_radii(nodes, e, r_um, size, spacing, min_r_um, iters=20, mu=0.9):
+def space_colonization(g: Genome, src: np.ndarray, size: float, min_r_um: float, rng,
+                       step_mm: float = 0.25, kill_mm: float = 0.4, max_iter: int = 80):
+    """Grow branching channels from the source points toward attractors sampled
+    where the demand field is high (Runions et al. 2007). Returns
+    (nodes, edges, radii_um); the first len(src) nodes are the roots."""
+    n_attr = int(10 + 150 * g.sc_strength)
+    cand = rng.uniform(0, size, (n_attr * 8, 3))
+    dem = region_weights(cand, size) @ np.asarray(g.demand_field, float)
+    prob = 0.1 + 0.9 * np.clip(dem, 0, 1)
+    attr = cand[rng.random(len(cand)) < prob / prob.max() * 0.25][:n_attr]
+    nodes = [np.array([x, y, 0.12]) for x, y in src]
+    parent = [-1] * len(nodes)
+    alive = np.ones(len(attr), bool)
+    di = g.sc_influence_mm
+    for _ in range(max_iter):
+        if not alive.any():
+            break
+        T = np.asarray(nodes)
+        tree = cKDTree(T)
+        A = attr[alive]
+        d, nearest = tree.query(A, distance_upper_bound=di)
+        pulled = np.isfinite(d)
+        if not pulled.any():
+            break
+        grow = {}
+        for a, ni in zip(A[pulled], nearest[pulled]):
+            v = a - T[ni]
+            grow.setdefault(ni, []).append(v / (np.linalg.norm(v) + 1e-9))
+        added = 0
+        for ni, vs in grow.items():
+            dirv = np.sum(vs, axis=0)
+            if np.linalg.norm(dirv) < 1e-6:
+                continue
+            new = np.clip(T[ni] + step_mm * dirv / np.linalg.norm(dirv), 0.05, size - 0.05)
+            if np.min(np.linalg.norm(T - new, axis=1)) < 0.5 * step_mm:
+                continue
+            nodes.append(new); parent.append(ni); added += 1
+        if not added:
+            break
+        T = np.asarray(nodes)
+        dk, _ = cKDTree(T).query(attr, distance_upper_bound=kill_mm)
+        alive &= ~np.isfinite(dk)
+    nodes = np.asarray(nodes)
+    parent = np.asarray(parent)
+    child = np.where(parent >= 0)[0]
+    if len(child) == 0:
+        return nodes, np.empty((0, 2), int), np.empty(0)
+    # Murray-style radii: count leaves below each node, r = r_tip * leaves^(1/n)
+    leaves = np.zeros(len(nodes))
+    is_parent = np.zeros(len(nodes), bool)
+    is_parent[parent[child]] = True
+    leaves[~is_parent] = 1
+    for i in range(len(nodes) - 1, -1, -1):   # children always come after their parent
+        if parent[i] >= 0:
+            leaves[parent[i]] += leaves[i]
+    # bores stay capillary (diameter below ~400 um) so the channel always wicks
+    r_node = np.minimum(g.sc_radius_um * leaves ** (1.0 / g.sc_pipe_exp), max(190.0, g.sc_radius_um))
+    edges = np.stack([parent[child], child], 1)
+    radii = r_node[child]
+    return nodes, edges.astype(int), radii
+
+
+def physarum_radii(nodes, e, r_um, size, spacing, min_r_um, iters=20, mu=0.9, src_idx=None):
     """Physarum-style adaptation (Tero et al. 2010) of strut radii on a fixed graph.
 
     Water enters at the wetted base and leaves where the lattice loses it to
@@ -228,7 +335,14 @@ def physarum_radii(nodes, e, r_um, size, spacing, min_r_um, iters=20, mu=0.9):
     vol0 = float((r_um**2 * L).sum())
     z = nodes[:, 2]
     side = np.minimum.reduce([nodes[:, 0], size - nodes[:, 0], nodes[:, 1], size - nodes[:, 1], size - z])
-    src = z < 0.6 * spacing
+    if src_idx is not None and len(src_idx):
+        src = np.zeros(n, bool)
+        anchors = nodes[src_idx]
+        dmin = np.min(np.linalg.norm(nodes[:, None, :] - anchors[None], axis=2), axis=1)
+        src = dmin < 0.6 * np.atleast_1d(spacing).mean()
+        src[src_idx] = True
+    else:
+        src = z < 0.6 * spacing
     snk = (side < 0.6 * spacing) & ~src
     if src.sum() == 0 or snk.sum() == 0:
         return r_um
@@ -265,8 +379,13 @@ def voxelize(lat: Lattice, voxel_um: float) -> np.ndarray:
     n = int(round(lat.size_mm / h))
     solid = np.zeros((n, n, n), bool)
     floor_r = 0.55 * h  # keeps sub-voxel struts connected on coarse grids
-    for (i, j), r_um in zip(lat.edges, lat.radii):
+    kind = lat.kind if lat.kind is not None else np.zeros(len(lat.edges), int)
+    bores = []
+    for (i, j), r_um, kd in zip(lat.edges, lat.radii, kind):
         a, b = lat.nodes[i], lat.nodes[j]
+        if kd == 1:   # hollow channel: solid wall now, open bore carved at the end
+            bores.append((a, b, max(r_um / 1000.0, floor_r)))
+            r_um = r_um + lat.wall_um
         r = max(r_um / 1000.0, floor_r)
         lo = np.maximum(np.floor((np.minimum(a, b) - r) / h).astype(int), 0)
         hi = np.minimum(np.ceil((np.maximum(a, b) + r) / h).astype(int) + 1, n)
@@ -289,6 +408,16 @@ def voxelize(lat: Lattice, voxel_um: float) -> np.ndarray:
             P = (np.stack([X, Y, Z], -1).reshape(-1, 3) + 0.5) * h
             inside = np.linalg.norm(P - c, axis=1) <= r
             solid[X.ravel()[inside], Y.ravel()[inside], Z.ravel()[inside]] = True
+    for a, b, r in bores:
+        lo = np.maximum(np.floor((np.minimum(a, b) - r) / h).astype(int), 0)
+        hi = np.minimum(np.ceil((np.maximum(a, b) + r) / h).astype(int) + 1, n)
+        ix, iy, iz = [np.arange(lo[d], hi[d]) for d in range(3)]
+        if min(len(ix), len(iy), len(iz)) == 0:
+            continue
+        X, Y, Z = np.meshgrid(ix, iy, iz, indexing="ij")
+        P = (np.stack([X, Y, Z], -1).reshape(-1, 3) + 0.5) * h
+        inside = _seg_dist(P, a, b) <= r
+        solid[X.ravel()[inside], Y.ravel()[inside], Z.ravel()[inside]] = False
     return solid
 
 

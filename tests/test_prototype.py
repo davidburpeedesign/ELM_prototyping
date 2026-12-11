@@ -6,7 +6,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from elm_proto.agents import evaluate  # noqa: E402
 from elm_proto.lattice import Genome, generate, voxelize  # noqa: E402
-from elm_proto.params import Material, load_params  # noqa: E402
+from elm_proto.params import Material, hydration_sources, load_params, organism  # noqa: E402
 from elm_proto.physics import simulate  # noqa: E402
 
 
@@ -26,6 +26,7 @@ def test_box_uptake_matches_crank_series():
     """Uptake into a gel box with every face immersed equals the product of
     three 1D slab solutions (Crank 1975). Checked within 6 percentage points (explicit scheme, 125 um voxels)."""
     p = load_params()
+    p["hydration"]["mode"] = "immersion"
     p["hydration"]["uptake_hours"] = 1.0
     p["hydration"]["drying_hours"] = 0.1
     dims = (8, 12, 20)
@@ -41,7 +42,7 @@ def test_box_uptake_matches_crank_series():
 
 def test_full_evaluation_runs_and_scores_in_range():
     d = evaluate(Genome(seed=3), load_params())
-    for k in ("uptake", "swelling", "livability"):
+    for k in ("hydration", "nutrient", "livability", "growth", "swelling"):
         assert 0.0 <= d.scores[k] <= 1.0
 
 
@@ -72,3 +73,48 @@ def test_dense_skin_lengthens_vapour_path():
     skinned = voxelize(generate(Genome(seed=3, skin_mm=0.6, skin_density=0.45), 4.0, 103), 125)
     a, b = vapour_path_mm(open_, 125), vapour_path_mm(skinned, 125)
     assert np.nanmean(np.where(np.isfinite(b), b, np.nan)) > np.nanmean(np.where(np.isfinite(a), a, np.nan))
+
+
+def test_sources_are_on_the_base_and_reproducible():
+    p = load_params()
+    a, b = hydration_sources(p), hydration_sources(p)
+    assert a.shape == (p["hydration"]["sources"]["count"], 2)
+    assert np.allclose(a, b)
+    assert (a > 0).all() and (a < p["domain"]["size_mm"]).all()
+
+
+def test_wicking_from_sources_beats_dry_pads_alone():
+    p = load_params()
+    lat = generate(Genome(seed=3), 4.0, 103, sources=hydration_sources(p) * 0.8)
+    gel = voxelize(lat, 125)
+    wet = simulate(gel, 125, p).metrics
+    p["hydration"]["sources"]["wicking"] = False
+    pads = simulate(gel, 125, p).metrics
+    assert wet["hydrated_fraction"] > 2 * pads["hydrated_fraction"]
+    assert wet["livability_score"] > pads["livability_score"]
+
+
+def test_hungrier_organism_starves_thick_gel():
+    p = load_params()
+    gel = voxelize(generate(Genome(seed=3, radius_um=320), 4.0, 103, sources=hydration_sources(p) * 0.8), 125)
+    p["livability"]["organism"] = "E. coli"
+    light = simulate(gel, 125, p).metrics["nutrient_delivered_fraction"]
+    p["livability"]["organism"] = "S. cerevisiae"
+    assert organism(p)["name"] == "S. cerevisiae"
+    heavy = simulate(gel, 125, p).metrics["nutrient_delivered_fraction"]
+    assert heavy < light
+
+
+def test_space_colonization_channels_start_at_sources_and_are_hollow():
+    p = load_params()
+    src = hydration_sources(p)
+    lat = generate(Genome(seed=4, sc_strength=0.6), 5.0, 103, sources=src)
+    ch = lat.kind == 1
+    assert ch.sum() > 10
+    roots = set(lat.edges[ch][:, 0]) - set(lat.edges[ch][:, 1])
+    assert roots and all(r < len(src) for r in roots)          # every channel tree grows from a source anchor
+    gel = voxelize(lat, 125)
+    e = lat.edges[ch][len(lat.edges[ch]) // 2]
+    mid = 0.5 * (lat.nodes[e[0]] + lat.nodes[e[1]])
+    i, j, k = (mid / 0.125).astype(int)
+    assert not gel[i, j, k]                                    # the bore is open

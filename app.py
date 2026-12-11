@@ -17,7 +17,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from elm_proto.export import gel_to_stl  # noqa: E402
 from elm_proto.optimizer import OBJECTIVES  # noqa: E402
-from elm_proto.params import load_params  # noqa: E402
+from elm_proto.lattice import Genome, generate, voxelize  # noqa: E402
+from elm_proto.params import hydration_sources, load_params, organism  # noqa: E402
 
 # ---------------------------------------------------------------- MORPHXGEN tokens
 BG, BG_DEEP, RAISE = "#f2f1ed", "#e7e6e1", "#fafaf8"
@@ -29,7 +30,10 @@ RAMP = ["#c6e0d9", "#6b95c2", "#4c58ad", "#312f4a", "#1e1d1e", "#472b31", "#8d3e
 RAMP_SCALE = [[i / 8, c] for i, c in enumerate(RAMP)]
 HOT_SCALE = [[i / 4, c] for i, c in enumerate(RAMP[4:])]   # void -> blush, for 0..1 quantities
 COOL = RAMP[1]
-STRUT_COLORS = [RAMP[0], RAMP[1], RAMP[6], RAMP[7], RAMP[8]]  # thin (cool) -> thick (hot)
+STRUT_COLORS = [RAMP[1], RAMP[2], RAMP[6], RAMP[7], RAMP[8]]  # thin (cool) -> thick (hot)
+CHANNEL_COLOR = RAMP[0]
+OBJ_COLORS = dict(zip(OBJECTIVES, [RAMP[1], RAMP[0], RAMP[7], RAMP[8], RAMP[6]]))
+OBJ_LABEL = {"hydration": "Hydration", "nutrient": "Nutrient", "livability": "Livability", "growth": "Growth", "swelling": "Swelling"}
 
 st.set_page_config(page_title="ELM Lattice Lab", layout="wide")
 st.markdown(f"""
@@ -74,6 +78,67 @@ def void_layout(fig, height=520, title=None):
     fig.update_xaxes(gridcolor="rgba(242,241,237,0.10)", zerolinecolor="rgba(242,241,237,0.20)", linecolor="rgba(242,241,237,0.30)")
     fig.update_yaxes(gridcolor="rgba(242,241,237,0.10)", zerolinecolor="rgba(242,241,237,0.20)", linecolor="rgba(242,241,237,0.30)")
     return fig
+
+
+def _lines(P, e, axes=(0, 1, 2)):
+    return [np.column_stack([P[e[:, 0], a], P[e[:, 1], a], np.full(len(e), np.nan)]).ravel() for a in axes]
+
+
+def lattice_figure(lat, height=640, title=None):
+    """3D view: background struts banded by radius, hollow channels, source points."""
+    fig = go.Figure()
+    kind = lat.kind if lat.kind is not None else np.zeros(len(lat.edges), int)
+    bg = kind == 0
+    r = lat.radii[bg]
+    bins = np.quantile(r, np.linspace(0, 1, 6))
+    for i in range(5):
+        sel = (r >= bins[i]) & (r <= bins[i + 1]) if i == 4 else (r >= bins[i]) & (r < bins[i + 1])
+        if not sel.any():
+            continue
+        xs, ys, zs = _lines(lat.nodes, lat.edges[bg][sel])
+        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=dict(color=STRUT_COLORS[i], width=2 + 2.2 * i),
+                                   name=f"r {bins[i]:.0f}–{bins[i+1]:.0f} µm", hoverinfo="skip"))
+    if (~bg).any():
+        xs, ys, zs = _lines(lat.nodes, lat.edges[~bg])
+        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=dict(color=CHANNEL_COLOR, width=7),
+                                   name="capillary channels", hoverinfo="skip"))
+    if lat.sources is not None and len(lat.sources):
+        fig.add_trace(go.Scatter3d(x=lat.sources[:, 0], y=lat.sources[:, 1], z=np.zeros(len(lat.sources)),
+                                   mode="markers", marker=dict(size=7, color=ACCENT, symbol="diamond"),
+                                   name="hydration sources"))
+    ax = dict(backgroundcolor=VOID, gridcolor="rgba(242,241,237,0.08)", color=BG)
+    fig.update_scenes(xaxis=dict(ax, title="x mm"), yaxis=dict(ax, title="y mm"), zaxis=dict(ax, title="z mm"),
+                      aspectmode="cube", camera=dict(eye=dict(x=1.25, y=1.25, z=0.85)))
+    return void_layout(fig, height, title)
+
+
+def thumb_figure(lat):
+    """Small side view (x–z projection) for the gallery."""
+    fig = go.Figure()
+    kind = lat.kind if lat.kind is not None else np.zeros(len(lat.edges), int)
+    for sel, color, w in [(kind == 0, RAMP[1], 1.2), (kind == 1, CHANNEL_COLOR, 2.4)]:
+        if sel.any():
+            xs, zs = _lines(lat.nodes, lat.edges[sel], axes=(0, 2))
+            fig.add_trace(go.Scatter(x=xs, y=zs, mode="lines", line=dict(color=color, width=w), hoverinfo="skip"))
+    if lat.sources is not None and len(lat.sources):
+        fig.add_trace(go.Scatter(x=lat.sources[:, 0], y=np.zeros(len(lat.sources)), mode="markers",
+                                 marker=dict(size=8, color=ACCENT, symbol="diamond"), hoverinfo="skip"))
+    fig.update_layout(height=260, paper_bgcolor=VOID, plot_bgcolor=VOID, margin=dict(l=6, r=6, t=6, b=6), showlegend=False)
+    fig.update_xaxes(visible=False, range=[-0.1, lat.size_mm + 0.1])
+    fig.update_yaxes(visible=False, range=[-0.2, lat.size_mm + 0.1])
+    return fig
+
+
+@st.cache_data(show_spinner=False, max_entries=400)
+def regen(genome_json: str, size_mm: float, min_r: float, sources_json: str):
+    g = Genome(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in json.loads(genome_json).items()})
+    return generate(g, size_mm, min_r, sources=np.asarray(json.loads(sources_json)))
+
+
+def regen_design(d, p_run):
+    return regen(json.dumps(d.genome.as_dict()), float(p_run["domain"]["size_mm"]),
+                 float(p_run["printer"]["min_strut_diameter_um"]) / 2,
+                 json.dumps(hydration_sources(p_run).tolist()))
 
 
 def run_in_subprocess(p, workers, progress):
@@ -130,23 +195,46 @@ with sb.expander("Material · BSA-PEGDA", expanded=False):
     m["E_Pa"] = st.number_input("Modulus E (MPa)", 0.01, 50.0, float(m["E_Pa"]) / 1e6, 0.1) * 1e6
     m["poisson"] = st.number_input("Poisson ratio", 0.0, 0.49, float(m["poisson"]), 0.01)
 
-with sb.expander("Hydration", expanded=False):
+with sb.expander("Hydration sources", expanded=True):
     h = p["hydration"]
+    hs = h.setdefault("sources", {})
+    modes = {"Point sources on the base": "sources", "Bench soak (fully immersed)": "immersion"}
+    h["mode"] = modes[st.radio("Wetting", list(modes), index=0 if h.get("mode", "sources") == "sources" else 1)]
+    hs["count"] = st.slider("Point sources on the base", 1, 20, int(hs.get("count", 5)))
+    hs["seed"] = st.number_input("Source layout seed", 0, 10_000, int(hs.get("seed", 3)))
+    hs["radius_um"] = st.number_input("Wetted spot radius (µm)", 100, 2000, int(hs.get("radius_um", 500)), 50)
+    hs["wicking"] = st.toggle("Medium wicks through fine pores", bool(hs.get("wicking", True)))
+    hs["wicking_pore_um"] = st.number_input("Largest wicking pore (µm)", 100, 1500, int(hs.get("wicking_pore_um", 400)), 25)
+    hs["supply_length_mm"] = st.number_input("Capillary supply length (mm)", 0.1, 10.0, float(hs.get("supply_length_mm", 0.7)), 0.1)
+
+with sb.expander("Hydration and drying", expanded=False):
     h["initial_water_activity"] = st.slider("Water activity before rewetting", 0.70, 0.99, float(h["initial_water_activity"]), 0.01)
     h["report_minutes"] = st.number_input("Report uptake at (min)", 1, 240, int(h["report_minutes"]))
-    h["uptake_hours"] = st.number_input("Immersion time (h)", 0.25, 12.0, float(h["uptake_hours"]), 0.25)
-    h["relative_humidity"] = st.slider("Drying RH", 0.0, 0.98, float(h["relative_humidity"]), 0.01)
-    h["drying_hours"] = st.number_input("Drying time (h)", 0.5, 48.0, float(h["drying_hours"]), 0.5)
+    h["uptake_hours"] = st.number_input("Wetting time from the sources (h)", 0.25, 12.0, float(h["uptake_hours"]), 0.25)
+    h["relative_humidity"] = st.slider("Air RH while the sources keep feeding", 0.0, 0.98, float(h["relative_humidity"]), 0.01)
+    h["drying_hours"] = st.number_input("Livability period (h)", 0.5, 48.0, float(h["drying_hours"]), 0.5)
     h["h_mass_m_s"] = st.select_slider("Evaporation coefficient (m/s)", [1e-3, 2e-3, 5e-3, 1e-2, 2e-2], value=float(h["h_mass_m_s"]))
     h["vent_length_mm"] = st.number_input("Evaporation shading length (mm)", 0.1, 10.0, float(h["vent_length_mm"]), 0.1)
 
-with sb.expander("Livability", expanded=False):
+with sb.expander("Organism and nutrient", expanded=True):
     lv = p["livability"]
-    lv["organism"] = st.text_input("Organism", lv["organism"])
-    lv["aw_growth"] = st.slider("Growth threshold a_w", 0.80, 0.99, float(lv["aw_growth"]), 0.01)
+    names = list(p["organisms"])
+    lv["organism"] = st.selectbox("Organism", names, index=names.index(lv["organism"]) if lv["organism"] in names else 0)
+    org = organism(p)
+    on = lv["organism"]
+    lv["aw_growth"] = st.slider("Growth threshold a_w", 0.80, 0.99, float(org["aw_growth"]), 0.01, key=f"awg_{on}")
+    lv["cell_loading_per_mL"] = st.select_slider("Cell loading (cells/mL)", [1e7, 1e8, 1e9, 1e10, 1e11],
+                                                 value=float(org["cell_loading_per_mL"]), key=f"load_{on}")
+    lv["uptake_mol_per_cell_s"] = st.number_input("Nutrient uptake (mol/cell/s)", 0.0, 1e-15, float(org["uptake_mol_per_cell_s"]),
+                                                  format="%.1e", key=f"upt_{on}")
+    lv["oxygen_depth_um"] = st.number_input("O₂ penetration depth (µm)", 10, 5000, int(org["oxygen_depth_um"]), key=f"o2_{on}")
     lv["target_hours"] = st.number_input("Hours above threshold = fully livable", 0.5, 48.0, float(lv["target_hours"]), 0.5)
-    lv["oxygen_limit"] = st.toggle("Limit by oxygen penetration", bool(lv["oxygen_limit"]))
-    lv["oxygen_depth_um"] = st.number_input("O₂ penetration depth (µm)", 10, 2000, int(lv["oxygen_depth_um"]))
+    lv["oxygen_limit"] = st.toggle("Limit by oxygen penetration", bool(lv["oxygen_limit"]) or org["oxygen"] == "aerobic")
+    nu = p.setdefault("nutrient", {})
+    nu["C0_mol_m3"] = st.number_input("Nutrient at the sources (mM)", 0.1, 100.0, float(nu.get("C0_mol_m3", 5.0)), 0.5)
+    nu["D_m2_s"] = st.select_slider("Nutrient diffusivity in gel (m²/s)", [1e-11, 3e-11, 1e-10, 3e-10, 6e-10],
+                                    value=float(nu.get("D_m2_s", 3e-10)))
+    st.caption(f"{org['oxygen']} · preset values are estimates; replace with your measurements")
 
 with sb.expander("Printer", expanded=False):
     pr = p["printer"]
@@ -169,11 +257,11 @@ with sb.expander("Domain and optimizer", expanded=True):
 sb.download_button("Download these parameters (YAML)", yaml.safe_dump(p, sort_keys=False), "elm_params.yaml")
 
 n_vox = int(round(p["domain"]["size_mm"] * 1000 / p["domain"]["voxel_um"]))
-evals = p["optimizer"]["elite"] * (3 + 4 * p["optimizer"]["generations"])
+evals = int(p["optimizer"]["elite"] * (3 + 6.5 * p["optimizer"]["generations"]))
 c1, c2 = st.columns([1, 3])
 go_btn = c1.button("Run agents", type="primary", width="stretch")
 c2.markdown(f'<div class="mx-sub">{n_vox}³ voxels · about {evals} lattice evaluations · '
-            f'rough time {evals * (n_vox / 40) ** 3 * 3.2 / max(workers, 1) / 60:.1f} min</div>', unsafe_allow_html=True)
+            f'rough time {evals * (n_vox / 40) ** 3 * 5.5 / max(workers, 1) / 60:.1f} min</div>', unsafe_allow_html=True)
 
 if go_btn:
     bar = st.progress(0.0, text="Starting agents")
@@ -183,10 +271,11 @@ if go_btn:
 
 res = st.session_state.get("res")
 if res is None:
-    st.markdown('<div class="mx-log">Set parameters on the left, then run the agents. Each generation the Hydration, '
-                'Swelling, Livability and Explorer agents each propose a new stochastic lattice from every lead design; '
-                'the Printability agent repairs proposals; the coordinator keeps the best printable balance.</div>',
-                unsafe_allow_html=True)
+    st.markdown('<div class="mx-log">Set parameters on the left, then run the agents. Water and nutrient enter from '
+                'point sources on the base. Each generation the Hydration, Nutrient, Livability, Growth, Swelling and '
+                'Explorer agents each propose a new stochastic lattice from every lead design, steering Physarum flow '
+                'and capillary channels toward the regions that need them; the Printability agent repairs proposals; '
+                'the coordinator keeps the best printable balance.</div>', unsafe_allow_html=True)
     st.stop()
 
 p_run = st.session_state["p"]
@@ -194,44 +283,27 @@ best = res.best
 m = best.metrics
 
 # ---------------------------------------------------------------- spec row
-cells = [("Uptake", f"{best.scores['uptake']:.2f}", f"{100*m['uptake_at_report']:.0f}% at {p_run['hydration']['report_minutes']} min"),
-         ("Swelling", f"{best.scores['swelling']:.2f}", f"{m['swelling_mismatch_stress_MPa']:.2f} MPa mismatch"),
+cells = [("Hydration", f"{best.scores['hydration']:.2f}", f"{100*m['hydration_retained']:.0f}% water held while drying"),
+         ("Nutrient", f"{best.scores['nutrient']:.2f}", "share of gel fed"),
          ("Livability", f"{best.scores['livability']:.2f}", f"{100*m['viable_volume_fraction']:.0f}% fully viable"),
-         ("Gel fraction", f"{m['gel_volume_fraction']:.2f}", f"{m['nodes']} nodes · {m['struts']} struts")]
-cols = st.columns(5)
+         ("Growth", f"{m['growth_volume_mm3']:.0f}", f"mm³ · {100*m['gel_volume_fraction']:.0f}% gel"),
+         ("Swelling", f"{best.scores['swelling']:.2f}", f"{m['swelling_mismatch_stress_MPa']:.2f} MPa mismatch")]
+cols = st.columns(6)
 for col, (lab, val, sub) in zip(cols, cells):
     col.markdown(f'<div class="mx-cell"><div class="mx-label">{lab}</div><div class="mx-value">{val}</div>'
                  f'<div class="mx-sub">{sub}</div></div>', unsafe_allow_html=True)
 dot = '<span class="mx-dot"></span>' if best.feasible else '<span class="mx-off"></span>'
-cols[4].markdown(f'<div class="mx-cell"><div class="mx-label">Printable</div><div class="mx-value">{"YES" if best.feasible else "NO"}</div>'
+cols[5].markdown(f'<div class="mx-cell"><div class="mx-label">Printable</div><div class="mx-value">{"YES" if best.feasible else "NO"}</div>'
                  f'<div class="mx-sub">{dot}largest pore {m["max_pore_um"]:.0f} µm</div></div>', unsafe_allow_html=True)
 st.markdown('<div class="mx-rule"></div>', unsafe_allow_html=True)
 
-tab_lat, tab_fields, tab_curves, tab_agents, tab_front, tab_export = st.tabs(
-    ["LATTICE", "FIELDS", "CURVES", "AGENTS", "TRADE-OFFS", "EXPORT"])
+tab_lat, tab_gal, tab_fields, tab_curves, tab_agents, tab_front, tab_export = st.tabs(
+    ["LATTICE", "GALLERY", "FIELDS", "CURVES", "AGENTS", "TRADE-OFFS", "EXPORT"])
 
 with tab_lat:
     lat = best.lattice
-    fig = go.Figure()
-    r = lat.radii
-    bins = np.quantile(r, np.linspace(0, 1, 6))
-    for i in range(5):
-        sel = (r >= bins[i]) & (r <= bins[i + 1]) if i == 4 else (r >= bins[i]) & (r < bins[i + 1])
-        if not sel.any():
-            continue
-        e = lat.edges[sel]
-        P = lat.nodes
-        xs = np.column_stack([P[e[:, 0], 0], P[e[:, 1], 0], np.full(len(e), np.nan)]).ravel()
-        ys = np.column_stack([P[e[:, 0], 1], P[e[:, 1], 1], np.full(len(e), np.nan)]).ravel()
-        zs = np.column_stack([P[e[:, 0], 2], P[e[:, 1], 2], np.full(len(e), np.nan)]).ravel()
-        fig.add_trace(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines",
-                                   line=dict(color=STRUT_COLORS[i], width=2 + 2.2 * i),
-                                   name=f"r {bins[i]:.0f}–{bins[i+1]:.0f} µm", hoverinfo="skip"))
-    fig.update_scenes(xaxis=dict(backgroundcolor=VOID, gridcolor="rgba(242,241,237,0.08)", title="x mm", color=BG),
-                      yaxis=dict(backgroundcolor=VOID, gridcolor="rgba(242,241,237,0.08)", title="y mm", color=BG),
-                      zaxis=dict(backgroundcolor=VOID, gridcolor="rgba(242,241,237,0.08)", title="z mm", color=BG),
-                      aspectmode="cube", camera=dict(eye=dict(x=1.25, y=1.25, z=0.85)))
-    st.plotly_chart(void_layout(fig, 640, "Winning lattice · struts banded by radius"), width="stretch", theme=None)
+    st.plotly_chart(lattice_figure(lat, 640, "Winning lattice · struts banded by radius, channels pale, sources coral"),
+                    width="stretch", theme=None)
     g = best.genome
     rf = " ".join(f"{x:+.2f}" for x in g.radius_field)
     sf = " ".join(f"{x:+.2f}" for x in g.spacing_field)
@@ -239,32 +311,49 @@ with tab_lat:
                 f'{g.radius_um:.0f} µm (z-grade {g.radius_grad_z:+.2f}, core-grade {g.radius_grad_core:+.2f}) · '
                 f'skin {g.skin_mm:.2f} mm at x{g.skin_density:.2f} spacing · node bulbs x{g.node_bulb:.2f} · '
                 f'vertical bias {g.aniso_z:.2f} · flow growth {g.flow_adapt:.2f} · connectivity {g.connectivity:.1f} · '
-                f'jitter {g.jitter:.2f} · seed {g.seed} · from the {best.origin} agent<br>'
+                f'jitter {g.jitter:.2f} · channels {g.sc_strength:.2f} (bore {g.sc_radius_um:.0f} µm, reach '
+                f'{g.sc_influence_mm:.1f} mm, branching exponent {g.sc_pipe_exp:.1f}) · seed {g.seed} · from the {best.origin} agent<br>'
+                f'Channel demand by octant {" ".join(f"{x:.2f}" for x in g.demand_field)}<br>'
                 f'Regional radius grading (8 octants) {rf}<br>Regional spacing grading {sf}</div>',
                 unsafe_allow_html=True)
 
 with tab_fields:
     F = best.fields
     n = F["livability"].shape[2]
-    k = st.slider("Slice height (voxel layer)", 0, n - 1, n // 2)
-    a, b, c = st.columns(3)
-    for col, key, title, cs in [(c, "vapour_path_mm", "Vapour path to open air (mm)", [[0, RAMP[8]], [0.5, RAMP[6]], [1, RAMP[3]]]),
-                                (a, "progress_report", f"Rewetting progress at {p_run['hydration']['report_minutes']} min", HOT_SCALE),
-                                (b, "livability", "Livability (share of target time)", HOT_SCALE)]:
-        arr = F[key][:, :, k].T.astype(float)
-        if key == "progress_report":
-            arr = np.where(best.gel[:, :, k].T, arr, np.nan)
-        zmax = float(np.nanmax(arr)) if key == "vapour_path_mm" and np.isfinite(np.nanmax(arr)) else 1
-        fig = go.Figure(go.Heatmap(z=arr, colorscale=cs, zmin=0, zmax=zmax, colorbar=dict(tickfont=dict(color=BG))))
-        fig.update_yaxes(scaleanchor="x")
-        col.plotly_chart(void_layout(fig, 460, title), width="stretch", theme=None)
+    k = st.slider("Slice height (voxel layer)", 0, n - 1, min(2, n - 1))
+    wick = np.where(best.gel, 0.5, np.where(F["wet_void"], 1.0, 0.0)).astype(float)
+    panels = [("progress_report", "Water at the end of wetting (share of full)", HOT_SCALE),
+              ("nutrient", "Nutrient at the end (C / C at source)", HOT_SCALE),
+              ("livability", "Livability (share of target time)", HOT_SCALE),
+              ("growth", "Growth zones (wet, fed, oxygenated)", HOT_SCALE),
+              ("wick", "Medium in pores (pale) · gel (mid) · air (dark)", [[0, RAMP[4]], [0.5, RAMP[2]], [1, RAMP[0]]]),
+              ("vapour_path_mm", "Vapour path to open air (mm)", [[0, RAMP[8]], [0.5, RAMP[6]], [1, RAMP[3]]])]
+    for row in (panels[:3], panels[3:]):
+        for col, (key, title, cs) in zip(st.columns(3), row):
+            arr = (wick if key == "wick" else F[key])[:, :, k].T.astype(float)
+            if key == "progress_report":
+                arr = np.where(best.gel[:, :, k].T, arr, np.nan)
+            zmax = float(np.nanmax(arr)) if key == "vapour_path_mm" and np.isfinite(np.nanmax(arr)) else 1
+            fig = go.Figure(go.Heatmap(z=arr, colorscale=cs, zmin=0, zmax=zmax, showscale=key != "wick",
+                                       colorbar=dict(tickfont=dict(color=BG))))
+            if k <= 1 and F.get("pad") is not None:
+                py, px = np.nonzero(F["pad"].T)
+                fig.add_trace(go.Scatter(x=px, y=py, mode="markers", marker=dict(size=3, color=ACCENT), showlegend=False,
+                                         hoverinfo="skip"))
+            fig.update_yaxes(scaleanchor="x")
+            col.plotly_chart(void_layout(fig, 420, title), width="stretch", theme=None)
+    st.markdown('<div class="mx-sub">Coral dots on the lowest layers mark the wetted spots under the hydration sources.</div>',
+                unsafe_allow_html=True)
 
 with tab_curves:
     a, b = st.columns(2)
     cv = best.curves
-    fig = go.Figure(go.Scatter(x=cv["uptake_t_min"], y=cv["uptake"], mode="lines", line=dict(color=RAMP[7], width=2)))
-    fig.update_xaxes(title="minutes immersed"); fig.update_yaxes(title="fraction rewetted", range=[0, 1.02])
-    a.plotly_chart(void_layout(fig, 420, "Uptake"), width="stretch", theme=None)
+    fig = go.Figure([go.Scatter(x=cv["uptake_t_min"], y=cv["uptake"], mode="lines", name="water (share of full)",
+                                line=dict(color=RAMP[7], width=2)),
+                     go.Scatter(x=cv["uptake_t_min"], y=cv["nutrient"], mode="lines", name="gel fed with nutrient",
+                                line=dict(color=RAMP[0], width=2))])
+    fig.update_xaxes(title="minutes since the sources were wetted"); fig.update_yaxes(range=[0, 1.02])
+    a.plotly_chart(void_layout(fig, 420, "Wetting from the sources"), width="stretch", theme=None)
     fig = go.Figure([go.Scatter(x=cv["dry_t_h"], y=cv["dry_frac_above_growth"], mode="lines", name="gel above growth a_w",
                                 line=dict(color=RAMP[7], width=2)),
                      go.Scatter(x=cv["dry_t_h"], y=cv["dry_mean_aw"], mode="lines", name="mean a_w",
@@ -280,9 +369,11 @@ with tab_agents:
     a.markdown(f'<div class="mx-log">{"<br>".join(res.log)}</div>', unsafe_allow_html=True)
     hist = pd.DataFrame(res.history)
     fig = go.Figure([go.Scatter(x=hist.generation, y=hist[k], mode="lines+markers", name=k,
-                                line=dict(color=c, width=2)) for k, c in zip(OBJECTIVES, [RAMP[1], RAMP[0], RAMP[7]])])
+                                line=dict(color=OBJ_COLORS[k], width=2)) for k in OBJECTIVES])
     fig.update_xaxes(title="generation", dtick=1); fig.update_yaxes(title="lead design score")
-    b.plotly_chart(void_layout(fig, 300, "Lead design by generation"), width="stretch", theme=None)
+    void_layout(fig, 360, "Lead design by generation")
+    fig.update_layout(legend=dict(y=-0.3), margin=dict(b=110))
+    b.plotly_chart(fig, width="stretch", theme=None)
     con = {k: v for k, v in res.contributions.items() if k != "Seed"}
     fig = go.Figure(go.Bar(x=list(con), y=list(con.values()), marker_color=RAMP[6]))
     fig.update_yaxes(title="proposals kept")
@@ -293,20 +384,78 @@ with tab_front:
     df = pd.DataFrame([{"uid": x.uid, "origin": x.origin, "gen": x.generation, "printable": x.feasible, **x.scores} for x in D])
     pf = {x.uid for x in res.pareto}
     df["front"] = df.uid.isin(pf)
+    c1, c2, c3 = st.columns(3)
+    xk = c1.selectbox("Horizontal", OBJECTIVES, index=0)
+    yk = c2.selectbox("Vertical", OBJECTIVES, index=2)
+    ck = c3.selectbox("Colour", OBJECTIVES, index=3)
     fig = go.Figure()
     for feas, sym, op in [(False, "x", 0.45), (True, "circle", 0.95)]:
-        s = df[df.printable == feas]
-        fig.add_trace(go.Scatter(x=s.uptake, y=s.livability, mode="markers", name="printable" if feas else "not printable",
-                                 marker=dict(symbol=sym, size=9, opacity=op, color=s.swelling, colorscale=RAMP_SCALE,
-                                             cmin=float(df.swelling.min()), cmax=float(df.swelling.max()), showscale=feas, colorbar=dict(title="swelling", tickfont=dict(color=BG))),
-                                 text=s.origin, hovertemplate="#%{customdata} %{text}<br>uptake %{x:.2f}<br>livability %{y:.3f}",
-                                 customdata=s.uid))
+        s_ = df[df.printable == feas]
+        fig.add_trace(go.Scatter(x=s_[xk], y=s_[yk], mode="markers", name="printable" if feas else "not printable",
+                                 marker=dict(symbol=sym, size=9, opacity=op, color=s_[ck], colorscale=RAMP_SCALE,
+                                             cmin=float(df[ck].min()), cmax=float(df[ck].max()), showscale=feas,
+                                             colorbar=dict(title=ck, tickfont=dict(color=BG))),
+                                 text=s_.origin, customdata=s_.uid,
+                                 hovertemplate=f"#%{{customdata}} %{{text}}<br>{xk} %{{x:.2f}}<br>{yk} %{{y:.3f}}"))
     w = df[df.uid == best.uid]
-    fig.add_trace(go.Scatter(x=w.uptake, y=w.livability, mode="markers", name="winner",
+    fig.add_trace(go.Scatter(x=w[xk], y=w[yk], mode="markers", name="winner",
                              marker=dict(symbol="circle-open", size=18, color=ACCENT, line=dict(width=2))))
-    fig.update_xaxes(title="uptake score"); fig.update_yaxes(title="livability score")
-    st.plotly_chart(void_layout(fig, 560, "Every evaluated lattice · uptake vs livability, colour = swelling"), width="stretch", theme=None)
+    fig.update_xaxes(title=f"{xk} score"); fig.update_yaxes(title=f"{yk} score")
+    st.plotly_chart(void_layout(fig, 560, f"Every evaluated lattice · {xk} vs {yk}, colour = {ck}"), width="stretch", theme=None)
     st.dataframe(df[df.front].sort_values("livability", ascending=False), width="stretch", hide_index=True)
+
+with tab_gal:
+    D = res.all_designs
+    f1, f2, f3, f4 = st.columns([1, 2, 2, 2])
+    only_ok = f1.toggle("Printable only", False)
+    origins = sorted({x.origin for x in D})
+    pick = f2.multiselect("From agent", origins, default=origins)
+    sort_k = f3.selectbox("Sort by", ["weighted"] + list(OBJECTIVES) + ["generation"])
+    gmax = max(x.generation for x in D)
+    gr = f4.slider("Generations", 0, gmax, (0, gmax)) if gmax > 0 else (0, 0)
+    W = p_run["optimizer"]["weights"]
+    wsum = sum(W.values()) or 1.0
+    sel = [x for x in D if x.origin in pick and gr[0] <= x.generation <= gr[1] and (x.feasible or not only_ok)]
+    keyf = (lambda x: -sum(W[k] * x.scores[k] for k in OBJECTIVES) / wsum) if sort_k == "weighted" else \
+           (lambda x: -x.generation) if sort_k == "generation" else (lambda x: -x.scores[sort_k])
+    sel.sort(key=keyf)
+    per = 12
+    pages = max(1, -(-len(sel) // per))
+    pg = st.number_input(f"Page (of {pages}) · {len(sel)} of {len(D)} lattices", 1, pages, 1)
+    chunk = sel[(pg - 1) * per: pg * per]
+    for row in range(0, len(chunk), 4):
+        for col, d in zip(st.columns(4), chunk[row:row + 4]):
+            lat_d = regen_design(d, p_run)
+            col.plotly_chart(thumb_figure(lat_d), width="stretch", theme=None, config={"staticPlot": True},
+                             key=f"th_{d.uid}")
+            tag = " · winner" if d.uid == best.uid else ""
+            col.markdown(f'<div class="mx-sub">{"<span class=mx-dot></span>" if d.feasible else "<span class=mx-off></span>"}'
+                         f'#{d.uid} · {d.origin} · gen {d.generation}{tag}<br>'
+                         + " · ".join(f"{k[:4]} {d.scores[k]:.2f}" for k in OBJECTIVES) + "</div>",
+                         unsafe_allow_html=True)
+            if col.button("Open", key=f"open_{d.uid}"):
+                st.session_state["gal_sel"] = d.uid
+    sel_uid = st.session_state.get("gal_sel")
+    chosen = next((x for x in D if x.uid == sel_uid), None)
+    if chosen is not None:
+        st.markdown('<div class="mx-rule"></div>', unsafe_allow_html=True)
+        a, b = st.columns([3, 2])
+        lat_c = regen_design(chosen, p_run)
+        a.plotly_chart(lattice_figure(lat_c, 560, f"Lattice #{chosen.uid} · {chosen.origin} agent, generation {chosen.generation}"),
+                       width="stretch", theme=None, key="gal_big")
+        mc = chosen.metrics
+        b.markdown('<div class="mx-label">Scores</div>', unsafe_allow_html=True)
+        b.dataframe(pd.DataFrame({"score": chosen.scores}), width="stretch")
+        b.markdown(f'<div class="mx-sub">{"Printable" if chosen.feasible else "Not printable"} · gel {100*mc["gel_volume_fraction"]:.0f}% · '
+                   f'growth {mc["growth_volume_mm3"]:.1f} mm³ · {100*mc["wicked_pore_fraction"]:.0f}% of pores wick · '
+                   f'largest pore {mc["max_pore_um"]:.0f} µm</div>', unsafe_allow_html=True)
+        if b.button("Build STL for this lattice", key="gal_stl"):
+            gel_c = voxelize(lat_c, p_run["domain"]["voxel_um"])
+            st.session_state["gal_stl_bytes"] = (chosen.uid, gel_to_stl(gel_c, p_run["domain"]["voxel_um"]))
+        got = st.session_state.get("gal_stl_bytes")
+        if got and got[0] == chosen.uid:
+            b.download_button("Download STL", got[1], f"elm_lattice_{chosen.uid}.stl", key="gal_dl")
+            b.download_button("Lattice graph (JSON)", json.dumps(lat_c.to_json()), f"elm_lattice_{chosen.uid}.json", key="gal_json")
 
 with tab_export:
     vox = p_run["domain"]["voxel_um"]

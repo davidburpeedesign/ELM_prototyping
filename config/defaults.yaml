@@ -7,20 +7,63 @@ material:            # BSA-PEGDA: 30 wt% BSA, 10 wt% PEGDA 700, 2 wt% LAP
   E_Pa: 1.5e6                  # PUB compressive modulus, cell-free
   poisson: 0.40                # GUESS
 hydration:
+  mode: sources                # sources = point sources on the base; immersion = bench soak, then dry in air
   initial_water_activity: 0.95 # GUESS: part has dried to the growth threshold before rewetting
-  uptake_hours: 2.0            # simulated immersion time
-  report_minutes: 10           # time at which uptake and penetration are reported
-  relative_humidity: 0.50      # drying environment
+  uptake_hours: 2.0            # hydration phase: water (and medium) enters from the point sources
+  report_minutes: 30
+  relative_humidity: 0.50      # drying environment during the livability phase
   h_mass_m_s: 5.0e-3           # GUESS evaporation mass-transfer coefficient, still air
-  vent_length_mm: 1.0          # GUESS how fast evaporation is shaded inside the lattice
-  drying_hours: 6.0
+  vent_length_mm: 1.0          # GUESS vapour-path shading length inside the lattice
+  drying_hours: 6.0            # livability phase: sources keep feeding while the air dries the part
   allowable_swelling_stress_MPa: 0.15   # GUESS
+  sources:                     # hydration point sources on the base (wet pads / wicks)
+    count: 5
+    radius_um: 500              # GUESS wetted spot of a wick or drop under the part
+    seed: 3
+    wicking: true              # medium wicks from the sources through connected fine pores
+    wicking_pore_um: 400       # GUESS largest pore that holds a capillary bridge in a 3D lattice
+    supply_length_mm: 0.7      # GUESS capillary path over which a wicked pore can keep up with evaporation
+nutrient:                      # carbon source carried by the medium
+  name: glucose-equivalent
+  C0_mol_m3: 5.0               # GUESS 5 mM at the sources
+  D_m2_s: 3.0e-10              # GUESS glucose in ~60% water hydrogel (free water ~6.7e-10)
 livability:
   organism: E. coli
-  aw_growth: 0.95              # GUESS
-  target_hours: 6.0            # hours above aw_growth that count as fully livable
+  target_hours: 6.0            # hours above the growth water activity that count as fully livable
   oxygen_limit: false
-  oxygen_depth_um: 60          # GUESS active-growth O2 penetration at 1e10 cells/mL
+organisms:                     # presets; all GUESS from general microbiology, replace with measurements
+  E. coli:
+    aw_growth: 0.95
+    aw_survival: 0.90
+    oxygen: facultative
+    cell_loading_per_mL: 1.0e10          # PUB UW loading
+    uptake_mol_per_cell_s: 8.0e-19       # GUESS ~10 mmol glucose/gDW/h x 0.3 pg DW
+    K_half_mol_m3: 0.05
+    oxygen_depth_um: 60
+  S. cerevisiae:
+    aw_growth: 0.90
+    aw_survival: 0.85
+    oxygen: facultative
+    cell_loading_per_mL: 1.0e9           # PUB UW loading
+    uptake_mol_per_cell_s: 3.0e-17       # GUESS ~10 mmol/gDW/h x ~10 pg DW (Crabtree-fermenting yeast is faster)
+    K_half_mol_m3: 0.2
+    oxygen_depth_um: 120
+  B. subtilis:
+    aw_growth: 0.93
+    aw_survival: 0.60                    # spores survive drying
+    oxygen: aerobic
+    cell_loading_per_mL: 1.0e9
+    uptake_mol_per_cell_s: 1.0e-18       # GUESS
+    K_half_mol_m3: 0.05
+    oxygen_depth_um: 150
+  Synechococcus (cyanobacteria):
+    aw_growth: 0.97
+    aw_survival: 0.90
+    oxygen: photosynthetic
+    cell_loading_per_mL: 1.0e9
+    uptake_mol_per_cell_s: 0.0           # fixes its own carbon; nutrient = light-limited, not modelled
+    K_half_mol_m3: 0.05
+    oxygen_depth_um: 2000
 printer:                       # PUB Sun et al. 2025, Anycubic Photon Mono X 6K
   pixel_um: 34.4
   min_strut_diameter_um: 206
@@ -33,4 +76,4 @@ optimizer:
   generations: 6
   elite: 4
   seed: 7
-  weights: {uptake: 1.0, swelling: 1.0, livability: 1.0}
+  weights: {hydration: 1.0, nutrient: 1.0, livability: 1.0, growth: 1.0, swelling: 0.5}

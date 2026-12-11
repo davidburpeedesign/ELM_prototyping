@@ -1,4 +1,5 @@
-"""Tier-1 voxel physics: rewetting uptake, swelling, drying and livability.
+"""Tier-1 voxel physics: hydration from point sources, nutrient delivery,
+swelling, drying, livability and growth volume.
 
 Explicit finite differences on the gel mask. Open pores are treated as
 instantly flooded during immersion (capillary filling is minutes, gel
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import ndimage
 
-from .params import RHO_WATER, Material, saturation_vapour_density
+from .params import RHO_WATER, Material, hydration_sources, organism, saturation_vapour_density
 
 AXES = (0, 1, 2)
 
@@ -77,40 +78,118 @@ def _neighbours(gel):
     return nb
 
 
+def wetting_masks(gel: np.ndarray, voxel_um: float, p: dict):
+    """Where the medium is: source pads on the base, plus (with wicking) the open
+    pores connected to a pad through pores small enough to hold a capillary bridge.
+    Returns (pad mask on the base layer, wet void mask, capillary path length mm)."""
+    src = p["hydration"].get("sources", {})
+    pts = hydration_sources(p)
+    nx, ny, nz = gel.shape
+    h = voxel_um / 1000
+    cx = (np.arange(nx) + 0.5) * h
+    cy = (np.arange(ny) + 0.5) * h
+    X, Y = np.meshgrid(cx, cy, indexing="ij")
+    pad = np.zeros((nx, ny), bool)
+    rad = max(float(src.get("radius_um", 300)) / 1000, 0.6 * h)
+    for x, y in pts:
+        pad |= (X - x) ** 2 + (Y - y) ** 2 <= rad**2
+    wet_void = np.zeros(gel.shape, bool)
+    if src.get("wicking", True) and pad.any():
+        void = ~gel
+        pore = 2 * ndimage.distance_transform_edt(np.pad(void, 1, constant_values=False))[1:-1, 1:-1, 1:-1] * voxel_um
+        wick = void & (pore <= float(src.get("wicking_pore_um", 400)))
+        lab, n = ndimage.label(wick)
+        seeds = np.unique(lab[:, :, 0][pad & wick[:, :, 0]])
+        # pores that touch a pad-wetted gel voxel also start wicking
+        seeds = seeds[seeds > 0]
+        if len(seeds):
+            wet_void = np.isin(lab, seeds)
+    # capillary path length (mm) from the pads through wicked pores
+    path = np.full(gel.shape, np.inf, np.float32)
+    if wet_void.any():
+        from skimage.graph import MCP_Geometric
+        # Poiseuille: a pore's hydraulic resistance per length ~ 1/r^2, so wide
+        # capillaries (designed channels) carry water further than tight gaps
+        r_ref = 0.5 * float(src.get("wicking_pore_um", 400)) / 2
+        cost = np.where(wet_void, np.clip((r_ref / np.maximum(pore / 2, 1.0)) ** 2, 0.25, 6.0), np.inf)
+        starts = np.argwhere(wet_void[:, :, 0] & pad)
+        starts = [(int(i), int(j), 0) for i, j in starts]
+        if starts:
+            cum, _ = MCP_Geometric(cost, fully_connected=True).find_costs(starts)
+            path = np.where(np.isfinite(cum), cum * voxel_um / 1000, np.inf).astype(np.float32)
+    return pad, wet_void, path
+
+
 def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = False) -> Result:
     mat = Material(p)
-    hyd, liv = p["hydration"], p["livability"]
+    org = organism(p)
+    hyd, liv, nut = p["hydration"], p["livability"], p.get("nutrient", {})
     h = voxel_um * 1e-6
     D = mat.D
-    dt = 0.9 * h * h / (6 * D)
+    Dn = float(nut.get("D_m2_s", 3e-10))
+    dt = 0.9 * h * h / (6 * max(D, Dn))
     gel = gel.astype(bool)
     ngel = int(gel.sum())
     if ngel == 0:
         return Result(metrics={"error": "empty"})
     g = gel.astype(np.float32)
     nbs = _neighbours(g)
-    n_open = sum((1 - nb) for _, _, nb in nbs) * g          # exposed faces per voxel
-
-    # distance from each gel voxel to the nearest gel surface (mm)
     depth = ndimage.distance_transform_edt(gel) * voxel_um / 1000.0
 
-    # ---------- 1. rewetting by immersion ----------
+    # ---------- wetted boundary faces from the point sources ----------
+    pad, wet_void, cap_path = wetting_masks(gel, voxel_um, p)
+    wv = wet_void.astype(np.float32)
+    # Long-term supply through a wicked pore falls off with its capillary path
+    # from a source (viscous resistance vs. evaporation from the menisci).
+    Ls = float(p["hydration"].get("sources", {}).get("supply_length_mm", 1.5))
+    supply = np.where(wet_void, np.exp(-np.nan_to_num(cap_path, posinf=1e9) / Ls), 0).astype(np.float32)
+    n_wet = np.zeros_like(g)
+    n_feed = np.zeros_like(g)
+    n_wick_dry = np.zeros_like(g)
+    for ax in AXES:
+        for st in (1, -1):
+            n_wet += _shift_fill(wv, ax, st, fill=0.0)
+            sf = _shift_fill(supply, ax, st, fill=0.0)
+            n_feed += sf
+            n_wick_dry += _shift_fill(wv, ax, st, fill=0.0) - sf
+    base = np.zeros_like(g)
+    base[:, :, 0] = pad.astype(np.float32)      # pad underneath the bottom layer
+    n_wet = (n_wet + base) * g
+    n_feed = (n_feed + base) * g
+    n_wick_dry *= g
+    if hyd.get("mode", "sources") == "immersion":
+        # bench soak: every open face sits in medium, then the part is lifted out to dry
+        n_wet = sum((1 - nb) for _, _, nb in nbs) * g
+        n_feed = np.zeros_like(g)
+        base = np.zeros_like(g)
+        supply = np.zeros_like(supply)
+        wet_void = np.zeros_like(wet_void)
+        wv = np.zeros_like(wv)
+    wetted_surface = float((n_wet > 0).sum() / max(((sum((1 - nb) for _, _, nb in nbs)) * g > 0).sum(), 1))
+
+    # ---------- 1. hydration phase: water and nutrient enter from the sources ----------
     w0 = mat.water_at_activity(float(hyd["initial_water_activity"]))
-    w = np.where(gel, w0, 0).astype(np.float32)
     weq = mat.w_eq
+    w = np.where(gel, w0, 0).astype(np.float32)
+    C0 = float(nut.get("C0_mol_m3", 5.0))
+    C = np.zeros_like(w)
+    q_vol = float(org.get("uptake_mol_per_cell_s", 0)) * float(org.get("cell_loading_per_mL", 1e10)) * 1e6
+    Kh = float(org.get("K_half_mol_m3", 0.05))
+    aw_g = float(org.get("aw_growth", 0.95))
     t_end = hyd["uptake_hours"] * 3600
     t_rep = hyd["report_minutes"] * 60
     steps = int(np.ceil(t_end / dt))
     rec_every = max(1, steps // 60)
-    lam = D * dt / (h * h)
-    t_hist, up_hist = [], []
+    lam, lamn = D * dt / (h * h), Dn * dt / (h * h)
+    t_hist, up_hist, nut_hist = [], [], []
     strain_lin_max_sd = 0.0
     w_rep = None
     for s in range(steps + 1):
         t = s * dt
         if s % rec_every == 0 or s == steps:
-            prog = float((w[gel].mean() - w0) / (weq - w0))
-            t_hist.append(t / 60); up_hist.append(prog)
+            t_hist.append(t / 60)
+            up_hist.append(float((w[gel].mean() - w0) / (weq - w0)))
+            nut_hist.append(float((C[gel] >= Kh).mean()))
             ev = mat.volumetric_strain(w[gel])
             el = np.cbrt(1 + ev) - 1
             strain_lin_max_sd = max(strain_lin_max_sd, float(np.percentile(np.abs(el - el.mean()), 95)))
@@ -118,56 +197,62 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
             w_rep = w.copy()
         if s == steps:
             break
-        lap = np.zeros_like(w)
+        lap = np.zeros_like(w); lapc = np.zeros_like(w)
         for ax, st, nb in nbs:
             lap += nb * (_shift(w, ax, st) - w)
-        # wetted faces sit half a voxel from the centre (factor 2), treated
-        # implicitly so single-voxel struts stay stable
-        w = np.where(gel, (w + lam * lap + 2 * lam * n_open * weq) / (1 + 2 * lam * n_open), 0)
+            lapc += nb * (_shift(C, ax, st) - C)
+        w = np.where(gel, (w + lam * lap + 2 * lam * n_wet * weq) / (1 + 2 * lam * n_wet), 0)
+        active = mat.water_activity(w) >= aw_g
+        uptake = q_vol * C / (Kh + C + 1e-12) * active
+        C = np.where(gel, (C + lamn * lapc + 2 * lamn * n_wet * C0 - uptake * dt) / (1 + 2 * lamn * n_wet), 0)
+        C = np.clip(C, 0, None)
     if w_rep is None:
         w_rep = w.copy()
     t_arr, u_arr = np.array(t_hist), np.array(up_hist)
-    t90 = float(np.interp(0.9, u_arr, t_arr)) if u_arr.max() >= 0.9 else float("inf")
+    hydrated_end = float(u_arr[-1])
+    t50 = float(np.interp(0.5, u_arr, t_arr)) if u_arr.max() >= 0.5 else float("inf")
     uptake_rep = float(np.interp(t_rep / 60, t_arr, u_arr))
-    prog_rep = np.where(gel, (w_rep - w0) / (weq - w0), 0)
-    # penetration depth: deepest depth band whose mean progress is still >= 50%
-    bins = np.arange(0, depth.max() + voxel_um / 1000, voxel_um / 1000)
-    pen = 0.0
-    for b0, b1 in zip(bins[:-1], bins[1:]):
-        m = gel & (depth > b0) & (depth <= b1)
-        if m.any() and prog_rep[m].mean() >= 0.5:
-            pen = b1
+    prog_end = np.where(gel, (w - w0) / (weq - w0), 0)
+    aw_end = mat.water_activity(w)
+    nutrient_ok = gel & (C >= Kh)
+    if q_vol == 0:           # autotroph: carbon not limiting in this model
+        nutrient_ok = gel.copy()
+    nutrient_frac = float(nutrient_ok[gel].mean())
     final_ev = mat.volumetric_strain(w[gel])
     final_lin = float(np.mean(np.cbrt(1 + final_ev) - 1))
-    sigma = mat.E / (1 - mat.nu) * strain_lin_max_sd / 1e6  # MPa, mismatch stress proxy
-
+    sigma = mat.E / (1 - mat.nu) * strain_lin_max_sd / 1e6
     lin0 = float(np.cbrt(1 + mat.volumetric_strain(np.float32(w0))) - 1)
-    mismatch_ratio = strain_lin_max_sd / max(abs(final_lin - lin0), 1e-9)
-    water_mass_mg = float(((weq - w0) * ngel * h**3 * RHO_WATER) * 1e6)
+    mismatch_ratio = strain_lin_max_sd / max(abs(float(np.cbrt(1 + mat.volumetric_strain(np.float32(weq))) - 1) - lin0), 1e-9)
+    water_mass_mg = float(((w[gel] - w0).sum() * h**3 * RHO_WATER) * 1e6)
 
-    # ---------- 2. drying in air ----------
+    # oxygen: aerobes need to be near a surface open to air (not flooded)
+    o2 = np.ones_like(w)
+    if liv.get("oxygen_limit") or org.get("oxygen") == "aerobic":
+        air_side = ndimage.distance_transform_edt(gel | wet_void) * voxel_um / 1000.0
+        o2 = np.exp(-np.maximum(air_side - voxel_um / 2000, 0) / (float(org.get("oxygen_depth_um", 60)) / 1000))
+
+    # ---------- 2. livability phase: sources keep feeding, air dries the rest ----------
     csat = saturation_vapour_density(22.0)
     rh = float(hyd["relative_humidity"])
-    # Evaporation is shaded by the vapour path: each exposed gel face loses water
-    # according to the geodesic distance, through open pores, to the outside air
-    # (sides and top; the base sits on a plate). Dense skins and tortuous pores
-    # therefore keep the interior humid; sealed pockets do not evaporate at all.
     geo = vapour_path_mm(gel, voxel_um)
-    L = float(hyd["vent_length_mm"])
+    Lv = float(hyd["vent_length_mm"])
     face_open = np.zeros(gel.shape, np.float32)
+    # faces open to air: dry pores, plus the unfed share of wicked pores
+    air = (~gel).astype(np.float32) - supply
     for ax in AXES:
         for st in (1, -1):
             nb_geo = _shift_fill(geo, ax, st, fill=np.inf if (ax == 2 and st == -1) else 0.0)
-            nb_gel = _shift_fill(g, ax, st, fill=0.0)
-            face_open += (1 - nb_gel) * np.exp(-nb_geo / L)
+            nb_air = _shift_fill(air, ax, st, fill=0.0 if (ax == 2 and st == -1) else 1.0)
+            face_open += nb_air * np.exp(-np.nan_to_num(nb_geo, nan=np.inf, posinf=1e9) / Lv)
     face_open *= g
-    hm = float(hyd["h_mass_m_s"])
-    evap_coeff = np.float32(hm * csat / (RHO_WATER * h))  # 1/s per fully open face
+    face_open = np.maximum(face_open - base, 0)   # the pad itself does not evaporate
+    evap_coeff = np.float32(float(hyd["h_mass_m_s"]) * csat / (RHO_WATER * h))
     t_dry = hyd["drying_hours"] * 3600
     steps_d = int(np.ceil(t_dry / dt))
-    aw_g = float(liv["aw_growth"])
     above = np.zeros_like(w)
-    wd = np.where(gel, weq, 0).astype(np.float32)
+    hyd_acc = np.zeros_like(w)
+    wd = w.copy()
+    Cd = C.copy()
     dry_t, dry_aw, dry_live = [], [], []
     rec_d = max(1, steps_d // 60)
     for s in range(steps_d):
@@ -175,51 +260,82 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         if s % rec_d == 0:
             dry_t.append(s * dt / 3600); dry_aw.append(float(aw[gel].mean()))
             dry_live.append(float((aw[gel] >= aw_g).mean()))
-        above += (aw >= aw_g) * g * dt
-        lap = np.zeros_like(wd)
+        ok = (aw >= aw_g) * g
+        above += ok * dt
+        hyd_acc += np.clip((wd - w0) / (weq - w0), 0, 1) * dt
+        lap = np.zeros_like(wd); lapc = np.zeros_like(wd)
         for ax, st, nb in nbs:
             lap += nb * (_shift(wd, ax, st) - wd)
+            lapc += nb * (_shift(Cd, ax, st) - Cd)
+        cons = q_vol * Cd / (Kh + Cd + 1e-12) * ok
+        Cd = np.clip(np.where(gel, (Cd + lamn * lapc + 2 * lamn * n_feed * C0 - cons * dt) / (1 + 2 * lamn * n_feed), 0), 0, None)
         evap = evap_coeff * face_open * np.clip(aw - rh, 0, None)
-        wd = np.clip(wd + (lam * lap - evap * dt) * g, 0.02, 1.0)
+        wd = (wd + lam * lap - evap * dt + 2 * lam * n_feed * weq) / (1 + 2 * lam * n_feed)
+        wd = np.clip(wd * g, 0.0, 1.0)
+    hydration_retained = float((hyd_acc[gel] / max(steps_d * dt, 1)).mean())
+    aw_late = mat.water_activity(wd)
+    nutrient_late = gel & (Cd >= Kh)
+    if q_vol == 0:
+        nutrient_late = gel.copy()
     target = liv["target_hours"] * 3600
-    live_score = np.clip(above / target, 0, 1)
-    if liv.get("oxygen_limit"):
-        o2 = np.exp(-np.maximum(depth - voxel_um / 2000, 0) / (liv["oxygen_depth_um"] / 1000))
-        live_score = live_score * o2
+    live_score = np.clip(above / target, 0, 1) * o2
     livability = float(live_score[gel].mean())
     viable_fraction = float((live_score[gel] >= 0.999).mean())
 
+    # ---------- growth volume: water, nutrient and oxygen all adequate ----------
+    # sustained: still wet enough and fed at the end of the livability phase
+    grow = gel & (aw_late >= aw_g) & nutrient_late & (o2 >= 0.5)
+    nutrient_frac = 0.5 * nutrient_frac + 0.5 * float(nutrient_late[gel].mean())
+    vox_mm3 = (voxel_um / 1000) ** 3
+    growth_mm3 = float(grow.sum() * vox_mm3)
+    domain_mm3 = gel.size * vox_mm3
+
     from .lattice import N_REGIONS, region_index
     reg = region_index(gel.shape, voxel_um)
-    oct_up, oct_live, oct_gel = [], [], []
+    oct = {k: [] for k in ("uptake", "live", "gel", "nutrient", "growth")}
     for i in range(N_REGIONS):
         mk = gel & (reg == i)
-        oct_gel.append(float(mk.sum() / max((reg == i).sum(), 1)))
-        oct_up.append(float(prog_rep[mk].mean()) if mk.any() else 1.0)
-        oct_live.append(float(live_score[mk].mean()) if mk.any() else 0.0)
+        oct["gel"].append(float(mk.sum() / max((reg == i).sum(), 1)))
+        oct["uptake"].append(float(prog_end[mk].mean()) if mk.any() else 1.0)
+        oct["live"].append(float(live_score[mk].mean()) if mk.any() else 0.0)
+        oct["nutrient"].append(float(nutrient_late[mk].mean()) if mk.any() else 0.0)
+        oct["growth"].append(float(grow[mk].sum() * vox_mm3))
 
     metrics = {
-        "_oct_uptake": oct_up, "_oct_live": oct_live, "_oct_gel": oct_gel,
+        "_oct_uptake": oct["uptake"], "_oct_live": oct["live"], "_oct_gel": oct["gel"],
+        "_oct_nutrient": oct["nutrient"], "_oct_growth": oct["growth"],
         "gel_volume_fraction": ngel / gel.size,
+        "hydrated_fraction": hydrated_end,
         "uptake_at_report": uptake_rep,
-        "t90_min": t90,
-        "penetration_mm": float(pen),
+        "t50_min": t50,
+        "wetted_surface_fraction": wetted_surface,
+        "wicked_pore_fraction": float(wet_void.sum() / max((~gel).sum(), 1)),
+        "fed_surface_fraction": float(n_feed.sum() / max((sum((1 - nb) for _, _, nb in nbs) * g).sum(), 1)),
         "water_taken_up_mg": water_mass_mg,
+        "hydration_retained": hydration_retained,
+        "nutrient_delivered_fraction": nutrient_frac,
+        "growth_volume_mm3": growth_mm3,
+        "growth_volume_fraction": growth_mm3 / domain_mm3,
         "final_linear_swelling_pct": 100 * final_lin,
         "swelling_mismatch_stress_MPa": sigma,
+        "swelling_mismatch_ratio": float(min(mismatch_ratio, 5.0)),
+        "start_linear_strain_pct": 100 * lin0,
         "livability_score": livability,
         "viable_volume_fraction": viable_fraction,
-        "swelling_mismatch_ratio": float(mismatch_ratio),
-        "start_linear_strain_pct": 100 * lin0,
         "tier1_valid": max(abs(final_lin), abs(lin0)) < 0.05,
         "dt_s": dt,
     }
-    curves = {"uptake_t_min": t_arr.tolist(), "uptake": u_arr.tolist(),
+    curves = {"uptake_t_min": t_arr.tolist(), "uptake": u_arr.tolist(), "nutrient": nut_hist,
               "dry_t_h": dry_t, "dry_mean_aw": dry_aw, "dry_frac_above_growth": dry_live}
     fields = {}
     if keep_fields:
-        fields = {"progress_report": prog_rep.astype(np.float32),
+        fields = {"progress_report": prog_end.astype(np.float32),
                   "livability": np.where(gel, live_score, np.nan).astype(np.float32),
+                  "nutrient": np.where(gel, Cd / C0, np.nan).astype(np.float32),
+                  "growth": np.where(gel, grow.astype(np.float32), np.nan).astype(np.float32),
+                  "wet_void": wet_void,
+                  "supply": supply,
+                  "pad": pad,
                   "depth_mm": depth.astype(np.float32),
                   "vapour_path_mm": np.where(np.isfinite(geo), geo, np.nan).astype(np.float32)}
     return Result(metrics=metrics, curves=curves, fields=fields)

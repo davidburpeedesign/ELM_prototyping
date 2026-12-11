@@ -13,7 +13,7 @@ import numpy as np
 from scipy import ndimage
 
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome, Lattice, generate, voxelize
-from .params import Material
+from .params import Material, hydration_sources, organism
 from .physics import simulate
 
 
@@ -71,7 +71,7 @@ def _maybe_reseed(g: Genome, rng, p=0.5) -> Genome:
 # ---------------------------------------------------------------- evaluation
 def evaluate(genome: Genome, p: dict, origin: str = "", generation: int = 0, keep: bool = False) -> Design:
     dom, pr = p["domain"], p["printer"]
-    lat = generate(genome, dom["size_mm"], pr["min_strut_diameter_um"] / 2)
+    lat = generate(genome, dom["size_mm"], pr["min_strut_diameter_um"] / 2, sources=hydration_sources(p))
     gel = voxelize(lat, dom["voxel_um"])
     sim = simulate(gel, dom["voxel_um"], p, keep_fields=keep)
     m = dict(sim.metrics)
@@ -89,33 +89,54 @@ def evaluate(genome: Genome, p: dict, origin: str = "", generation: int = 0, kee
 def objective_scores(m: dict, p: dict) -> dict:
     """Absolute, interpretable objective scores in 0..1 (higher is better)."""
     if "error" in m:
-        return {"uptake": 0.0, "swelling": 0.0, "livability": 0.0}
-    mat = Material(p)
-    w0 = mat.water_at_activity(p["hydration"]["initial_water_activity"])
-    h = p["domain"]["voxel_um"] * 1e-6
-    n = round(p["domain"]["size_mm"] / (p["domain"]["voxel_um"] / 1000))
-    ref_mg = (mat.w_eq - w0) * 0.8 * n**3 * h**3 * 1000 * 1e6  # water an 80%-solid block would take up
-    # speed of rewetting and amount of water banked both count: thin struts win speed, more gel wins amount
-    uptake = 0.5 * m["uptake_at_report"] + 0.5 * min(1.0, m["water_taken_up_mg"] / ref_mg)
+        return {k: 0.0 for k in ("hydration", "nutrient", "livability", "growth", "swelling")}
+    # hydration: how fast the sources rewet the part, and how wet it stays while the air dries it
+    hydration = 0.3 * m["uptake_at_report"] + 0.7 * m["hydration_retained"]
+    # growth volume: gel that stays wet, fed and oxygenated; half the block is treated as full marks
+    growth = min(1.0, m["growth_volume_fraction"] / 0.5)
     # share of the free swelling that is NOT fighting itself (uneven fronts cause stress)
     swelling = 1.0 - min(1.0, m["swelling_mismatch_ratio"])
-    return {"uptake": float(uptake), "swelling": float(max(swelling, 0.0)), "livability": float(m["livability_score"])}
+    return {"hydration": float(hydration), "nutrient": float(m["nutrient_delivered_fraction"]),
+            "livability": float(m["livability_score"]), "growth": float(growth),
+            "swelling": float(max(swelling, 0.0))}
+
+
+def _demand(g: Genome, need, rng, gain=0.25) -> Genome:
+    """Stigmergy: write where the colony needs water or food into the demand field
+    that steers the space-colonization channels, and switch channels on."""
+    need = np.asarray(need, float)
+    need = (need - need.min()) / (np.ptp(need) + 1e-9)
+    g = _nudge_field(g, "demand_field", gain * (need - 0.5), rng)
+    if g.sc_strength < 0.15 or rng.random() < 0.5:
+        g = _nudge(g, rng, sc_strength=+0.12)
+    return g
 
 
 # ---------------------------------------------------------------- agents
 class MaterialAgent:
+    """Briefs the others on the hydrogel and the organism living in it."""
     name = "Material"
 
     def __init__(self, p):
         self.mat = Material(p)
+        self.org = organism(p)
 
     def briefing(self, p) -> str:
-        m = self.mat
+        m, o = self.mat, self.org
         w0 = m.water_at_activity(p["hydration"]["initial_water_activity"])
-        wg = m.water_at_activity(p["livability"]["aw_growth"])
+        wg = m.water_at_activity(o["aw_growth"])
+        nut = p.get("nutrient", {})
+        q = float(o["uptake_mol_per_cell_s"]) * float(o["cell_loading_per_mL"]) * 1e6
+        reach = (np.sqrt(2 * float(nut.get("D_m2_s", 3e-10)) * float(nut.get("C0_mol_m3", 5)) / q) * 1000
+                 if q > 0 else float("inf"))
+        src = p["hydration"].get("sources", {})
         return (f"BSA-PEGDA: equilibrium water fraction {m.w_eq:.2f} (q={m.q}), as-printed polymer fraction "
-                f"{m.phi_print:.2f}, D={m.D:.1e} m2/s. Rewetting starts at water fraction {w0:.2f}; "
-                f"growth needs water fraction above {wg:.2f} (a_w {p['livability']['aw_growth']}).")
+                f"{m.phi_print:.2f}, D={m.D:.1e} m2/s. {o['name']}: grows above a_w {o['aw_growth']} "
+                f"(water fraction {wg:.2f}, rewetting starts at {w0:.2f}), {o['oxygen']}, "
+                f"{float(o['cell_loading_per_mL']):.0e} cells/mL. Nutrient reaches about "
+                f"{reach:.2f} mm into gel before the cells eat it. Water comes from "
+                f"{src.get('count', 0)} point sources on the base"
+                f"{' and wicks through fine pores' if src.get('wicking', True) else ''}.")
 
     def assess(self, d: Design) -> str:
         if not d.metrics.get("tier1_valid", True):
@@ -125,29 +146,59 @@ class MaterialAgent:
 
 
 class HydrationAgent:
+    """Gets water from the point sources into, and kept in, the gel."""
     name = "Hydration"
-    objective = "uptake"
+    objective = "hydration"
 
     def assess(self, d: Design) -> str:
         m = d.metrics
-        return (f"{100*m['uptake_at_report']:.0f}% rewetted by the report time, t90 {m['t90_min']:.0f} min, "
-                f"front {m['penetration_mm']:.2f} mm deep, {m['water_taken_up_mg']:.1f} mg taken up.")
+        return (f"{100*m['uptake_at_report']:.0f}% rewetted by the report time; {100*m['wicked_pore_fraction']:.0f}% of "
+                f"pores wick from the sources; gel holds {100*m['hydration_retained']:.0f}% of its water on average "
+                f"while drying.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
-        slow = _worst_regions(m["_oct_uptake"], k=2, low=True)
-        if m["uptake_at_report"] < 0.9:
-            # thin the struts only where rewetting lags; open vertical wicking paths
-            g = _nudge_field(g, "radius_field", -0.12 * slow, rng)
+        dry = 1 - np.asarray(m["_oct_uptake"])
+        choice = rng.integers(4)
+        if m["wicked_pore_fraction"] < 0.4 or choice == 0:
+            # pores too big to wick: tighten spacing where water does not arrive
+            g = _nudge_field(g, "spacing_field", -0.12 * _worst_regions(m["_oct_uptake"], k=3), rng)
             g = _nudge(g, rng, aniso_z=+0.05)
-        elif rng.random() < 0.5:
-            # route water: grow a Physarum-style delivery network from the wet base
-            g = _nudge(g, rng, flow_adapt=+0.15)
+        elif choice == 1:
+            # route capillary channels from the sources to the driest regions
+            g = _demand(g, 1 - np.asarray(m["_oct_live"]), rng)
+        elif choice == 2:
+            # Physarum: thicken the struts that carry water away from the sources
+            g = _nudge(g, rng, flow_adapt=+0.12)
         else:
-            # rewetting is fast everywhere: bank more water where the gel is sparse
-            sparse = _worst_regions(m["_oct_gel"], k=2, low=True)
-            g = _nudge_field(g, "radius_field", +0.10 * sparse, rng)
-            g = _nudge(g, rng, node_bulb=+0.06, connectivity=+0.05)
+            # wider channel bores carry water further (Poiseuille)
+            g = _nudge(g, rng, sc_radius_um=+0.12, sc_pipe_exp=-0.1)
+        return _maybe_reseed(g, rng)
+
+
+class NutrientAgent:
+    """Keeps every cell within reach of the medium. Cells eat the nutrient as it
+    diffuses in, so thick gel starves at its core."""
+    name = "Nutrient"
+    objective = "nutrient"
+
+    def __init__(self, p):
+        self.p = p
+
+    def assess(self, d: Design) -> str:
+        m = d.metrics
+        return f"{100*m['nutrient_delivered_fraction']:.0f}% of gel gets nutrient above the half-saturation level."
+
+    def propose(self, g: Genome, d: Design, rng) -> Genome:
+        m = d.metrics
+        starved = _worst_regions(m["_oct_nutrient"], k=3)
+        if m["nutrient_delivered_fraction"] < 0.95:
+            # starving cores: thinner struts there, more of them
+            g = _nudge_field(g, "radius_field", -0.12 * starved, rng)
+            g = _nudge_field(g, "spacing_field", -0.08 * starved, rng)
+            g = _nudge(g, rng, node_bulb=-0.06)
+        if rng.random() < 0.5:
+            g = _demand(g, 1 - np.asarray(m["_oct_nutrient"]) + 0.5 * (1 - np.asarray(m["_oct_live"])), rng)
         return _maybe_reseed(g, rng)
 
 
@@ -157,7 +208,7 @@ class SwellingAgent:
 
     def assess(self, d: Design) -> str:
         m = d.metrics
-        flag = " ABOVE allowable" if m["swelling_mismatch_stress_MPa"] > 0 and m["swelling_mismatch_stress_MPa"] > m.get("_allow_MPa", 1e9) else ""
+        flag = " ABOVE allowable" if m["swelling_mismatch_stress_MPa"] > m.get("_allow_MPa", 1e9) else ""
         return (f"Uneven swelling peaks at {100*m['swelling_mismatch_ratio']:.0f}% of the free swelling, "
                 f"stress proxy {m['swelling_mismatch_stress_MPa']:.3f} MPa{flag}.")
 
@@ -174,38 +225,68 @@ class SwellingAgent:
 
 
 class LivabilityAgent:
+    """Keeps the gel above the organism's growth water activity for the target time."""
     name = "Livability"
     objective = "livability"
 
     def __init__(self, p):
         self.p = p
+        self.org = organism(p)
 
     def assess(self, d: Design) -> str:
         m = d.metrics
-        o2 = " with oxygen limit" if self.p["livability"].get("oxygen_limit") else ""
+        o2 = " with oxygen limit" if (self.p["livability"].get("oxygen_limit") or self.org["oxygen"] == "aerobic") else ""
         return (f"Livability score {m['livability_score']:.3f}{o2}; {100*m['viable_volume_fraction']:.1f}% of gel stays "
-                f"above a_w {self.p['livability']['aw_growth']} for the full target.")
+                f"above a_w {self.org['aw_growth']} for the full target.")
 
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
         dry = _worst_regions(m["_oct_live"], k=3, low=True)
-        if self.p["livability"].get("oxygen_limit"):
+        if self.p["livability"].get("oxygen_limit") or self.org["oxygen"] == "aerobic":
             # oxygen-limited: keep struts thin, shelter the interior with a denser skin
             g = _nudge_field(g, "spacing_field", -0.10 * dry, rng)
             g = _nudge(g, rng, skin_mm=+0.06, skin_density=-0.06)
+            return _maybe_reseed(g, rng)
+        choice = rng.integers(4)
+        if choice == 0:
+            # feed the dry regions directly with capillary channels
+            g = _demand(g, 1 - np.asarray(m["_oct_live"]), rng, gain=0.35)
+        elif choice == 1:
+            # slow evaporation: denser skin lengthens the vapour path
+            g = _nudge(g, rng, skin_mm=+0.08, skin_density=-0.08)
+        elif choice == 2:
+            # tighter pores in dry regions so the medium wicks there
+            g = _nudge_field(g, "spacing_field", -0.10 * dry, rng)
         else:
-            # drying-limited: thicken where the gel dries first, and slow evaporation
-            # with a denser skin (longer vapour path) and water-holding node bulbs
-            g = _nudge_field(g, "radius_field", +0.12 * dry, rng)
-            choice = rng.integers(4)
-            if choice == 0:
-                g = _nudge(g, rng, skin_mm=+0.08, skin_density=-0.08)
-            elif choice == 1:
-                g = _nudge(g, rng, node_bulb=+0.10)
-            elif choice == 2 and g.flow_adapt > 0.2:
-                g = _nudge(g, rng, flow_adapt=+0.10)
-            else:
-                g = _nudge(g, rng, radius_grad_core=+0.08, spacing_mm=-0.04)
+            g = _nudge(g, rng, node_bulb=+0.10)
+        return _maybe_reseed(g, rng)
+
+
+class GrowthAgent:
+    """Wants room for the colony: more gel volume, as long as it stays wet and fed."""
+    name = "Growth"
+    objective = "growth"
+
+    def assess(self, d: Design) -> str:
+        m = d.metrics
+        return (f"Growth volume {m['growth_volume_mm3']:.1f} mm3 ({100*m['growth_volume_fraction']:.0f}% of the block) "
+                f"out of {100*m['gel_volume_fraction']:.0f}% gel.")
+
+    def propose(self, g: Genome, d: Design, rng) -> Genome:
+        m = d.metrics
+        gel = np.asarray(m["_oct_gel"]); grow = np.asarray(m["_oct_growth"])
+        vol = max(gel.mean(), 1e-6)
+        live = np.asarray(m["_oct_live"])
+        # add gel where it would live (wet, fed) but is sparse; trim it where it dies
+        add = (live > np.median(live)) & (gel < np.median(gel))
+        cut = live < 0.3
+        g = _nudge_field(g, "radius_field", 0.10 * add - 0.08 * cut, rng)
+        if m["growth_volume_fraction"] > 0.8 * m["gel_volume_fraction"]:
+            # nearly all gel is alive: grow the colony's home
+            g = _nudge(g, rng, radius_um=+0.05, spacing_mm=-0.03)
+        else:
+            g = _nudge(g, rng, spacing_mm=+0.02)
+        del vol, grow
         return _maybe_reseed(g, rng)
 
 
@@ -260,7 +341,7 @@ class PrintabilityAgent:
         pore = 2 * ndimage.distance_transform_edt(np.pad(void, 1, constant_values=False))[1:-1, 1:-1, 1:-1]
         return {"narrow_void_fraction": narrow, "sealed_void_fraction": sealed,
                 "connected_fraction": float(largest), "max_pore_um": float(pore.max() * vox),
-                "min_strut_diameter_um": float(2 * lat.radii.min())}
+                "min_strut_diameter_um": float(2 * lat.radii[(lat.kind == 0) if lat.kind is not None else slice(None)].min())}
 
     @staticmethod
     def is_feasible(m: dict, p: dict) -> bool:

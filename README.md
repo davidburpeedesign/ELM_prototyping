@@ -2,8 +2,10 @@
 
 One interface that runs a team of agents to design **stochastic, graded beam-and-node lattices** for
 3D-printed engineered living materials (BSA-PEGDA hydrogel with embedded microbes). Every candidate lattice is
-voxelized and simulated for **water uptake**, **swelling** and **microbe livability**, checked for
-**printability**, and the agents iterate toward the best printable balance.
+voxelized and simulated with water and nutrient fed from **point hydration sources** on its base, scored for
+**hydration**, **nutrient delivery**, **livability** and **growth volume** of the chosen organism (with even
+**swelling** as a guardrail), checked for **printability**, and the agents iterate toward the best printable
+balance. Every lattice the agents generate can be browsed in the **Gallery** tab.
 
 All material, hydration, livability and printer numbers are provisional defaults from the project research
 (`config/defaults.yaml`, each tagged PUB / DERIVED / GUESS). Replace them with prototype measurements as they
@@ -25,17 +27,19 @@ uv run python -m elm_proto.cli --generations 6 --out runs/demo
 uv run pytest                        # physics and generator tests
 ```
 
-A default run (5 mm cube, 125 um voxels, 6 generations) evaluates about 108 lattices and takes a few
-minutes on a laptop CPU.
+A default run (5 mm cube, 125 um voxels, 6 generations) evaluates about 170 lattices and takes about
+5 minutes on a laptop CPU with 3 workers.
 
 ## The agents
 
 | Agent | Knows | Proposes |
 | --- | --- | --- |
-| Material | BSA-PEGDA swelling, sorption isotherm, diffusivity | Briefs the team; flags when strain leaves the tier-1 model's range |
-| Hydration | Rewetting speed, penetration front, water taken up, per region | Thins struts only in the regions that rewet slowest; grows a Physarum-style water network; adds vertical wicking bias |
+| Material | BSA-PEGDA swelling, sorption isotherm, diffusivity; the organism's water, nutrient and oxygen needs | Briefs the team (incl. how far nutrient reaches before the cells eat it); flags when strain leaves the tier-1 range |
+| Hydration | Wetting from the sources, share of pores that wick, water held while drying, per region | Tightens pores where water does not arrive; routes capillary channels to dry regions; Physarum flow from the sources; wider channel bores |
+| Nutrient | Nutrient concentration vs. the organism's half-saturation level, per region | Thins and multiplies struts where cores starve; points channels at starved regions |
+| Livability | Time each voxel stays above the organism's growth water activity; oxygen limit for aerobes | Feeds dry regions with channels; denser skin (longer vapour path); tighter pores; node reservoirs |
+| Growth | Gel that stays wet, fed and oxygenated (mm3), per region | Adds gel where it would live, trims it where it dies |
 | Swelling | Uneven swelling between thick and thin regions | Smooths the regional grading fields and gradients |
-| Livability | Time each voxel stays above the growth water activity, per region; optional oxygen limit | Thickens the regions that dry first; adds a denser skin (longer vapour path), node reservoirs, or flow growth |
 | Printability | Min strut and gap (206 um), sealed resin pockets, max wicking pore (1 mm), connectivity | Repairs every proposal before it is simulated |
 | Explorer | Nothing in particular | Random jumps, random regional grading and fresh seeds, to keep the search stochastic |
 | Breeder | Two lead designs | Crossover, gene by gene and region by region |
@@ -48,8 +52,11 @@ Each lattice comes from a genome:
 - a denser outer skin (thickness and density) on the sides and top; the base stays open for wicking
 - node bulbs (spheres at joints that act as small water reservoirs)
 - a vertical bias for strut direction
-- Physarum-style flow growth: radii adapt to carry water from the wet base to the evaporating surfaces,
+- Physarum-style flow growth: radii adapt to carry water from the hydration sources to the evaporating surfaces,
   with total gel volume held constant (after Tero et al. 2010)
+- capillary channels: hollow printed tubes (open bore, printable wall) grown from the hydration sources by
+  space colonization (Runions et al. 2007) toward attractors sampled from a per-octant demand field that the
+  Hydration, Nutrient and Livability agents write (stigmergy); bores branch by a Murray-style law
 - connectivity, irregularity and a random seed
 
 Nodes are placed by variable-density Poisson-disc sampling, struts come from a pruned (optionally
@@ -57,13 +64,21 @@ anisotropic) Delaunay graph, and the result is voxelized for simulation.
 
 ## Model, in brief (tier 1, prototype)
 
-- Rewetting: the part starts dried to a set water activity and is immersed; open pores flood instantly and
-  water diffuses into the struts (explicit finite differences, checked against Crank's solution in the tests).
+- Hydration sources: a random group of points on the base (count, spot radius and layout seed are inputs).
+  Medium wets the gel above each spot and wicks through connected pores up to a set size. A wicked pore keeps
+  supplying gel only within a capillary supply length of a source, measured along the pore network with a
+  Poiseuille weighting (wide channels carry water further). Bench soak (full immersion) is still available.
+- Water and nutrient diffuse into the struts together (explicit finite differences; full-immersion uptake is
+  checked against Crank's solution in the tests). Cells consume nutrient by Monod kinetics wherever they are
+  wet enough to grow.
+- Organisms: presets for E. coli, S. cerevisiae, B. subtilis and Synechococcus (growth and survival a_w,
+  oxygen need, cell loading, nutrient uptake, half-saturation). Values are estimates to be replaced.
 - Swelling: volumetric strain from polymer fraction, relative to the as-printed state; the score penalises
   uneven swelling (stress proxy).
-- Drying and livability: gel surfaces evaporate to room humidity, shaded by the geodesic vapour path through
-  open pores to the outside air (sealed pockets do not evaporate); each
-  voxel's livability is the time it stays above the growth water activity, over a target time.
+- Livability period: the sources keep feeding while the rest of the surface evaporates to room humidity,
+  shaded by the geodesic vapour path to open air; each voxel's livability is the time it stays above the
+  organism's growth water activity, over a target time. Growth volume is the gel that is still wet enough,
+  fed and oxygenated at the end.
 - Printability: checks on the voxel grid against the printer profile.
 
 ## Layout

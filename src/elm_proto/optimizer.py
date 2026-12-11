@@ -1,5 +1,6 @@
 """Coordinator: runs the agents generation by generation and keeps the
-designs that best balance uptake, swelling and livability while printable."""
+designs that best balance hydration, nutrient delivery, livability and growth
+volume while keeping swelling even and the part printable."""
 from __future__ import annotations
 
 import multiprocessing
@@ -11,11 +12,11 @@ from typing import Callable
 
 import numpy as np
 
-from .agents import (HEAT, BreederAgent, Design, ExplorerAgent, HydrationAgent, LivabilityAgent, MaterialAgent,
-                     PrintabilityAgent, SwellingAgent, evaluate)
+from .agents import (HEAT, BreederAgent, Design, ExplorerAgent, GrowthAgent, HydrationAgent, LivabilityAgent,
+                     MaterialAgent, NutrientAgent, PrintabilityAgent, SwellingAgent, evaluate)
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome
 
-OBJECTIVES = ("uptake", "swelling", "livability")
+OBJECTIVES = ("hydration", "nutrient", "livability", "growth", "swelling")
 
 
 @dataclass
@@ -43,8 +44,10 @@ def random_genome(rng) -> Genome:
     vals["node_bulb"] = float(rng.uniform(1.0, 1.6))
     vals["aniso_z"] = float(rng.uniform(0.8, 1.3))
     vals["flow_adapt"] = float(rng.choice([0.0, rng.uniform(0.2, 0.8)]))
+    vals["sc_strength"] = float(rng.choice([0.0, rng.uniform(0.2, 0.8)]))
     for k, (lo, hi) in FIELD_BOUNDS.items():
-        vals[k] = tuple(rng.uniform(lo, hi, N_REGIONS) * 0.4)
+        mid = 0.5 * (lo + hi)
+        vals[k] = tuple(mid + (rng.uniform(lo, hi, N_REGIONS) - mid) * 0.4)
     return Genome(**vals, seed=int(rng.integers(1, 2**31 - 1))).clipped()
 
 
@@ -86,10 +89,11 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
 
     material = MaterialAgent(p)
     hydration, swelling, livability = HydrationAgent(), SwellingAgent(), LivabilityAgent(p)
+    nutrient, growth = NutrientAgent(p), GrowthAgent()
     explorer, printer, breeder = ExplorerAgent(), PrintabilityAgent(), BreederAgent()
     HEAT["value"] = 1.0
     best_f, stall = -np.inf, 0
-    proposers = [hydration, swelling, livability, explorer]
+    proposers = [hydration, nutrient, livability, growth, swelling, explorer]
     log = [f"[Material] {material.briefing(p)}"]
     contributions = {a.name: 0 for a in proposers}
     contributions["Seed"] = 0
@@ -126,8 +130,10 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
                 log.append(f"[Gen {gen}] Lead design #{e.uid} ({e.origin}): " + ", ".join(
                     f"{k} {e.scores[k]:.2f}" for k in OBJECTIVES))
                 log.append(f"  [Hydration] {hydration.assess(e)}")
-                log.append(f"  [Swelling] {swelling.assess(e)}")
+                log.append(f"  [Nutrient] {nutrient.assess(e)}")
                 log.append(f"  [Livability] {livability.assess(e)}")
+                log.append(f"  [Growth] {growth.assess(e)}")
+                log.append(f"  [Swelling] {swelling.assess(e)}")
                 log.append(f"  [Printability] {printer.assess(e, p)}")
                 log.append(f"  [Material] {material.assess(e)}")
             # step-size adaptation: widen the search after a stall, narrow it after progress
