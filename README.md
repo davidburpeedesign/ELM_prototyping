@@ -47,6 +47,32 @@ generation's attractors read (`_need_unreached` pulls struts toward pore the mat
 `_need_suffocated` pushes material out of pore that has medium but no air), so the matrix has a say in where
 the geometry goes rather than only scoring the geometry it was given. Struts can be coloured by the matrix and oxygen fields.
 
+## Geometry modes
+
+**Lattice** (default) grows beam-and-node struts from the hydration sources by space colonization, as described
+below. The matrix, in the self-aggregating mode, then fills that lattice's pores.
+
+**Grown** makes the organism build the structure. The printed part is only a sparse feeding scaffold, at the
+printer's minimum strut; everything else is grown out from it by supply-limited interfacial growth, one thin
+layer at a time:
+
+- medium wicks up through the solid from the source pads, so the supply at a front falls with the geodesic
+  path back to a pad;
+- oxygen diffuses in from the open air and is consumed at the biomass surface, so a front that sticks out
+  into open space breathes better than one in a crevice.
+
+Growth rate is the product of the two, raised to a branchiness exponent (`grow_oxygen_exp`, a genome gene).
+**Nothing in the code draws a branch.** Branching is the Mullins-Sekerka instability of a diffusion-limited
+front — the faster-breathing tips run away from their neighbours — which is the same mechanism behind
+dense-branching morphology in real colonies. A front that cannot breathe or cannot be fed does not advance,
+so the form stops on its own rather than filling the block.
+
+The objective set becomes the base five plus `yield`, which counts matrix the organism built **that can still
+breathe** (within the aerobic depth of open air), not matrix for its own sake. A **Grown form** agent owns
+the scaffold sparsity and the front genes and trades yield against the dead core. Printability is checked on
+the scaffold alone, since that is the only part that goes on the printer, and the Export tab offers its STL
+separately.
+
 All material, hydration, livability and printer numbers are provisional defaults from the project research
 (`config/defaults.yaml`, each tagged PUB / DERIVED / GUESS). Replace them with prototype measurements as they
 come in.
@@ -81,7 +107,8 @@ A default run (5 x 10 x 5 mm, 125 um voxels, 6 generations) evaluates about 170 
 | Growth | Gel that stays wet, fed and oxygenated (mm3), per region | Adds gel where it would live, trims it where it dies |
 | Swelling | Uneven swelling between thick and thin regions | Smooths the regional grading fields and gradients |
 | Printability | Min strut and gap (206 um), sealed resin pockets, max wicking pore (1 mm), connectivity | Repairs every proposal before it is simulated |
-| Aggregation (self-aggregating mode only) | Oxygen depth, matrix reach, bridging, pore closure and self-choking | Thins gel that cannot breathe; wicks medium further in; tightens growth so gaps can close |
+| Aggregation (self-aggregating, lattice geometry) | Oxygen depth, matrix reach, bridging, pore closure and self-choking | Thins gel that cannot breathe; wicks medium further in; tightens growth so gaps can close |
+| Grown form (grown geometry) | Scaffold sparsity, how far the front advanced, how much of the grown matrix still breathes | Trades yield against the dead core: fewer layers and a sparser scaffold when it grows itself shut, longer wicking when the far matrix starves |
 | Explorer | Nothing in particular | Random jumps, random regional grading and fresh seeds, to keep the search stochastic |
 | Breeder | Two lead designs | Crossover, gene by gene and region by region |
 | Coordinator | Your objective weights | Keeps the designs with the best weighted, printable balance; widens the mutation size when the search stalls; records the trade-off front |

@@ -85,6 +85,12 @@ def aggregating(p: dict) -> bool:
             or bool(p.get("aggregation", {}).get("enabled", False)))
 
 
+def grown_geometry(p: dict) -> bool:
+    """True when the structure itself is grown: the printed part is only a
+    feeding scaffold and the matrix builds the rest."""
+    return aggregating(p) and str(p.get("geometry_mode", "lattice")) == "grown"
+
+
 def organism(p: dict) -> dict:
     """The selected organism's parameters (preset, with any overrides in p['livability'])."""
     name = p["livability"]["organism"]

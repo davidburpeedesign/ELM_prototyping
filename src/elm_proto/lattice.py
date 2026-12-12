@@ -35,6 +35,13 @@ BOUNDS = {
     "flow_adapt": (0.0, 1.0),         # Physarum flow adaptation of radii after growth
     "node_bulb": (1.0, 2.0),          # node sphere radius / thickest strut at that node (water reservoirs)
     "need_gain": (0.0, 1.0),          # how much the fine need map (vs. the regional demand) places attractors
+    # grown geometry mode: the printed part is only a feeding scaffold, the rest is grown
+    "scaffold_density": (0.3, 4.0),   # attractors per mm3 for the printed feeding scaffold
+    "grow_steps": (6.0, 40.0),        # growth layers added
+    "grow_oxygen_exp": (0.5, 4.0),    # how sharply growth follows oxygen: the branchiness exponent
+    "grow_noise": (0.0, 0.8),         # randomness at the growth front
+    "grow_fraction": (0.02, 0.20),    # share of the front that advances each layer
+    "grow_supply_mm": (0.3, 3.0),     # wicking length of medium through the grown solid
 }
 FIELD_BOUNDS = {"demand_field": (0.0, 1.0)}
 N_REGIONS = 8  # octants of the domain: index = 4*ix + 2*iy + iz, each 0 (low) or 1 (high)
@@ -58,6 +65,12 @@ class Genome:
     flow_adapt: float = 0.0
     node_bulb: float = 1.2
     need_gain: float = 0.0
+    scaffold_density: float = 1.5
+    grow_steps: float = 24.0
+    grow_oxygen_exp: float = 1.5
+    grow_noise: float = 0.3
+    grow_fraction: float = 0.08
+    grow_supply_mm: float = 1.2
     demand_field: tuple = (0.5,) * N_REGIONS   # where growth should reach, by region (written by agents)
     need_map: tuple = ()                       # finer need map, 1 mm cells, flattened (written by agents)
     need_shape: tuple = ()
