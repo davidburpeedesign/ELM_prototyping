@@ -40,6 +40,21 @@ def _shift_edge(a, axis, step):
     return out
 
 
+def coarse_need(value: np.ndarray, weight: np.ndarray, shape: tuple[int, int, int], cell: int) -> np.ndarray:
+    """Average `value` over 1 mm cells, weighted by `weight`, filling empty
+    cells from the nearest filled one. Same convention as the hydration need
+    maps in physics.py, so the agents can read both the same way."""
+    sl = tuple(slice(0, cs * cell) for cs in shape)
+    block = lambda a: a[sl].reshape(shape[0], cell, shape[1], cell, shape[2], cell).sum((1, 3, 5))
+    num, den = block(value * weight), block(weight)
+    has = den > 0
+    out = np.where(has, num / np.maximum(den, 1e-9), 0.0)
+    if has.any() and not has.all():
+        _, near = ndimage.distance_transform_edt(~has, return_indices=True)
+        out = np.where(has, out, out[tuple(near)])
+    return out
+
+
 def tortuosity(w: np.ndarray | float, cfg: dict) -> np.ndarray | float:
     """Diffusivity multiplier as matrix accumulates (PUB, BNC study):
     chi = chi_medium * (1 - f * w / (w + w_half)), w = matrix weight fraction."""
@@ -218,6 +233,24 @@ def simulate_aggregation(gel: np.ndarray, voxel_um: float, p: dict, supply: np.n
 
     starved = pore & ~fed
     suffocated = pore & fed & (o2 < o_thresh)
+
+    # ---------- need maps: where the matrix failed, so the next growth can act ----------
+    # These are the only route from this simulation back into the geometry: the
+    # lattice generator scatters attractors by them, so the matrix gets a say in
+    # where the next generation puts material.
+    from .lattice import NEED_CELL_MM
+    cell = max(1, int(round(NEED_CELL_MM * 1000 / voxel_um)))
+    cshape = tuple(max(1, n // cell) for n in gel.shape)
+    pw = pore.astype(np.float32)
+    # pore the matrix never reached: pull struts in, to shorten the supply path
+    unreached = coarse_need((1.0 - occupancy).astype(np.float32), pw, cshape, cell)
+    # pore that has medium but no air: material here should come out, not go in
+    suffocated_c = coarse_need(suffocated.astype(np.float32), pw, cshape, cell)
+    metrics.update({
+        "_need_unreached": np.round(unreached, 3).ravel().tolist(),
+        "_need_suffocated": np.round(suffocated_c, 3).ravel().tolist(),
+    })
+
     metrics.update({
         "aerobic_pore_fraction": aerobic_pore_fraction,
         "colonisation_reach": colonisation,

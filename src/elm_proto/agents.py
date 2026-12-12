@@ -334,12 +334,17 @@ class AggregationAgent:
     def propose(self, g: Genome, d: Design, rng) -> Genome:
         m = d.metrics
         a = self.p.get("aggregation", {})
+        # stigmergy: pull the next growth toward the pore the matrix never
+        # reached, and push material out of the pore that has medium but no air
+        if "_need_unreached" in m:
+            g = _need(g, d, "_need_unreached", rng, mix=0.6)
+            suff = _regional(np.asarray(m["_need_suffocated"], float), tuple(m["_need_shape"]))
+            g = _nudge_field(g, "demand_field", -0.5 * suff, rng)
         if m.get("dead_core_fraction", 0) > 0.5 * float(a.get("max_dead_core_fraction", 1.0)):
             # thick gel cannot breathe: thinner struts and smaller joints
             g = _nudge(g, rng, radius_cap_um=-0.09, tip_radius_um=-0.07, node_bulb=-0.07)
         elif m.get("limited_by_medium_fraction", 0) > m.get("limited_by_oxygen_fraction", 0):
             # the matrix is starved of medium, not air: wick further in
-            g = _need(g, d, "_need_dry", rng)
             g = _nudge(g, rng, attractor_density=+0.07, link_mm=+0.05)
         elif m.get("bridging_fraction", 0) < 0.5:
             # gaps too wide to close: pack the growth a little tighter
