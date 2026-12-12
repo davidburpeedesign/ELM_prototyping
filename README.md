@@ -42,7 +42,10 @@ wide enough to hold water can still be too wide to breathe.
 
 In this mode the optimizer runs two extra objectives (`colonisation`, `bridging`) and an **Aggregation**
 agent that thins gel with a dead core, wicks medium further in when the matrix is starved, and tightens the
-growth when gaps are too wide to bridge. Struts can be coloured by the matrix and oxygen fields.
+growth when gaps are too wide to bridge. Like the other field agents it writes 1 mm need maps that the next
+generation's attractors read (`_need_unreached` pulls struts toward pore the matrix never reached,
+`_need_suffocated` pushes material out of pore that has medium but no air), so the matrix has a say in where
+the geometry goes rather than only scoring the geometry it was given. Struts can be coloured by the matrix and oxygen fields.
 
 All material, hydration, livability and printer numbers are provisional defaults from the project research
 (`config/defaults.yaml`, each tagged PUB / DERIVED / GUESS). Replace them with prototype measurements as they

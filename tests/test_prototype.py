@@ -219,3 +219,34 @@ def test_thick_gel_fails_the_dead_core_guardrail():
     assert not aggregation_guardrails_ok(
         {"dead_core_fraction": 0.0, "pore_closure_fraction": 0.0,
          "self_choking_ratio": a["min_self_choking_ratio"] - 0.01}, p)
+
+
+def test_aggregation_writes_need_maps_that_steer_the_next_growth():
+    """The matrix has to be able to change the geometry, not only score it: it
+    writes 1 mm need maps that the next generation's attractors read."""
+    from elm_proto.agents import AggregationAgent
+    p = load_params()
+    p["domain"]["size_mm"] = 4.0
+    p["material_mode"] = "self_aggregating"
+    p["aggregation"]["days"] = 1.0
+    d = evaluate(Genome(seed=3), p)
+    shape = tuple(d.metrics["_need_shape"])
+    assert shape == (4, 4, 4)
+    for k in ("_need_unreached", "_need_suffocated"):
+        v = np.asarray(d.metrics[k])
+        assert v.size == 64 and np.isfinite(v).all() and 0.0 <= v.min() and v.max() <= 1.0
+
+    child = AggregationAgent(p).propose(d.genome, d, np.random.default_rng(0))
+    assert len(child.need_map) == 64                       # the map rode into the genome
+    assert child.need_gain > d.genome.need_gain            # and is actually weighted
+    assert not np.allclose(child.demand_field, d.genome.demand_field)
+
+    # the map alone, with every other gene held fixed, moves the geometry
+    from dataclasses import replace
+    from elm_proto.lattice import generate
+    src = hydration_sources(p)
+    off = replace(d.genome, need_map=child.need_map, need_shape=child.need_shape, need_gain=0.0)
+    on = replace(off, need_gain=0.6)
+    a = voxelize(generate(off, 4.0, 103, sources=src), 125)
+    b = voxelize(generate(on, 4.0, 103, sources=src), 125)
+    assert not np.array_equal(a, b)
