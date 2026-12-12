@@ -13,8 +13,16 @@ import numpy as np
 from scipy import ndimage
 
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome, Lattice, generate, voxelize
-from .params import Material, hydration_sources, organism
+from .params import Material, aggregating, hydration_sources, organism
 from .physics import simulate
+
+OBJECTIVES_TOP_DOWN = ("hydration", "nutrient", "livability", "growth", "swelling")
+OBJECTIVES_AGGREGATING = OBJECTIVES_TOP_DOWN + ("colonisation", "bridging")
+
+
+def objective_names(p: dict) -> tuple[str, ...]:
+    """The objective set for the material mode in use."""
+    return OBJECTIVES_AGGREGATING if aggregating(p) else OBJECTIVES_TOP_DOWN
 
 
 @dataclass
@@ -90,16 +98,25 @@ def evaluate(genome: Genome, p: dict, origin: str = "", generation: int = 0, kee
 def objective_scores(m: dict, p: dict) -> dict:
     """Absolute, interpretable objective scores in 0..1 (higher is better)."""
     if "error" in m:
-        return {k: 0.0 for k in ("hydration", "nutrient", "livability", "growth", "swelling")}
+        return {k: 0.0 for k in objective_names(p)}
     # hydration: how fast the sources rewet the part, and how wet it stays while the air dries it
     hydration = 0.3 * m["uptake_at_report"] + 0.7 * m["hydration_retained"]
     # growth volume: gel that stays wet, fed and oxygenated; half the block is treated as full marks
     growth = min(1.0, m["growth_volume_fraction"] / 0.5)
     # share of the free swelling that is NOT fighting itself (uneven fronts cause stress)
     swelling = 1.0 - min(1.0, m["swelling_mismatch_ratio"])
-    return {"hydration": float(hydration), "nutrient": float(m["nutrient_delivered_fraction"]),
-            "livability": float(m["livability_score"]), "growth": float(growth),
-            "swelling": float(max(swelling, 0.0))}
+    scores = {"hydration": float(hydration), "nutrient": float(m["nutrient_delivered_fraction"]),
+              "livability": float(m["livability_score"]), "growth": float(growth),
+              "swelling": float(max(swelling, 0.0))}
+    if aggregating(p):
+        # how much of the pore space the matrix reaches, discounted when there is
+        # barely any pore space to reach (a solid block with one wet pore must
+        # not score full marks), and how much of the bridgeable gap it closes
+        floor = float(p.get("aggregation", {}).get("min_pore_fraction", 0.2))
+        room = min(1.0, (1.0 - float(m.get("gel_volume_fraction", 1.0))) / max(floor, 1e-9))
+        scores["colonisation"] = float(m.get("colonisation_reach", 0.0) * room)
+        scores["bridging"] = float(m.get("bridging_fraction", 0.0))
+    return scores
 
 
 def _need(g: Genome, d: Design, key: str, rng, mix=0.5) -> Genome:
@@ -285,6 +302,54 @@ class GrowthAgent:
         return _maybe_reseed(g, rng)
 
 
+def aggregation_guardrails_ok(m: dict, p: dict) -> bool:
+    """Guardrails for the self-aggregating mode. Dead core is the one that also
+    applies top-down, because gel deeper than the aerobic depth cannot breathe
+    whoever built the matrix; it is checked in both modes."""
+    a = p.get("aggregation", {})
+    if m.get("dead_core_fraction", 0.0) > float(a.get("max_dead_core_fraction", 1.0)):
+        return False
+    if not aggregating(p):
+        return True
+    return (m.get("pore_closure_fraction", 0.0) <= float(a.get("max_pore_closure", 1.0))
+            and m.get("self_choking_ratio", 1.0) >= float(a.get("min_self_choking_ratio", 0.0)))
+
+
+class AggregationAgent:
+    """Wants the matrix to reach and bridge the pore space: open, shallow gel
+    near the feeding sources, with gaps narrow enough to close."""
+    name = "Aggregation"
+    objective = "colonisation"
+
+    def __init__(self, p):
+        self.p = p
+
+    def assess(self, d: Design) -> str:
+        m = d.metrics
+        return (f"Matrix reaches {100*m.get('colonisation_reach', 0):.0f}% of the pore space and bridges "
+                f"{100*m.get('bridging_fraction', 0):.0f}% of the closable gaps; {100*m.get('pore_closure_fraction', 0):.0f}% "
+                f"of pore volume filled, supply down to {100*m.get('self_choking_ratio', 1):.0f}% of its start, "
+                f"{100*m.get('dead_core_fraction', 0):.0f}% of gel deeper than {m.get('aerobic_depth_mm', 1):.2f} mm.")
+
+    def propose(self, g: Genome, d: Design, rng) -> Genome:
+        m = d.metrics
+        a = self.p.get("aggregation", {})
+        if m.get("dead_core_fraction", 0) > 0.5 * float(a.get("max_dead_core_fraction", 1.0)):
+            # thick gel cannot breathe: thinner struts and smaller joints
+            g = _nudge(g, rng, radius_cap_um=-0.09, tip_radius_um=-0.07, node_bulb=-0.07)
+        elif m.get("limited_by_medium_fraction", 0) > m.get("limited_by_oxygen_fraction", 0):
+            # the matrix is starved of medium, not air: wick further in
+            g = _need(g, d, "_need_dry", rng)
+            g = _nudge(g, rng, attractor_density=+0.07, link_mm=+0.05)
+        elif m.get("bridging_fraction", 0) < 0.5:
+            # gaps too wide to close: pack the growth a little tighter
+            g = _nudge(g, rng, attractor_density=+0.06, kill_mm=-0.05, link_per_node=+0.06)
+        else:
+            # room to spread without filling up
+            g = _nudge(g, rng, kill_mm=+0.05, hollow_trunks=+0.06)
+        return _maybe_reseed(g, rng)
+
+
 class ExplorerAgent:
     """Stochastic exploration: random gene jumps, a random demand field, fresh seeds."""
     name = "Explorer"
@@ -351,7 +416,8 @@ class PrintabilityAgent:
         return (m.get("narrow_void_fraction", 1) <= 0.15 and m.get("sealed_void_fraction", 1) <= 0.005
                 and m.get("connected_fraction", 0) >= 0.98
                 and m.get("max_pore_um", 1e9) <= pr["max_wicking_pore_um"] * 1.05
-                and m.get("min_strut_diameter_um", 0) >= pr["min_strut_diameter_um"] - 1e-6)
+                and m.get("min_strut_diameter_um", 0) >= pr["min_strut_diameter_um"] - 1e-6
+                and aggregation_guardrails_ok(m, p))
 
     def assess(self, d: Design, p: dict) -> str:
         m = d.metrics

@@ -14,7 +14,9 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import ndimage
 
-from .params import RHO_WATER, Material, hydration_sources, organism, saturation_vapour_density
+from .aggregation import simulate_aggregation
+from .params import (RHO_WATER, Material, aggregating, hydration_sources, organism,
+                     saturation_vapour_density)
 
 AXES = (0, 1, 2)
 
@@ -355,6 +357,12 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         live_c, hyd_c, nut_c = fill(live_c), fill(hyd_c), fill(nut_c)
     room_c = 1 - n_c / cell**3
 
+    # ---------- self-aggregating mode: matrix grown in the pore space ----------
+    agg_cfg = dict(p.get("aggregation", {}))
+    agg_cfg["enabled"] = aggregating(p)
+    agg_metrics, agg_fields = simulate_aggregation(gel, voxel_um, {**p, "aggregation": agg_cfg},
+                                                   supply, keep_fields=keep_fields)
+
     metrics = {
         "_need_shape": list(cshape),
         "_need_dry": (1 - hyd_c).ravel().round(3).tolist(),
@@ -383,6 +391,7 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
         "viable_volume_fraction": viable_fraction,
         "tier1_valid": max(abs(final_lin), abs(lin0)) < 0.05,
         "dt_s": dt,
+        **agg_metrics,
     }
     curves = {"uptake_t_min": t_arr.tolist(), "uptake": u_arr.tolist(), "nutrient": nut_hist,
               "dry_t_h": dry_t, "dry_mean_aw": dry_aw, "dry_frac_above_growth": dry_live}
@@ -397,5 +406,6 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
                   "supply": supply,
                   "pad": pad,
                   "depth_mm": depth.astype(np.float32),
-                  "vapour_path_mm": np.where(np.isfinite(geo), geo, np.nan).astype(np.float32)}
+                  "vapour_path_mm": np.where(np.isfinite(geo), geo, np.nan).astype(np.float32),
+                  **agg_fields}
     return Result(metrics=metrics, curves=curves, fields=fields)
