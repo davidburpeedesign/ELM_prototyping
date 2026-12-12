@@ -19,8 +19,8 @@ from elm_proto.aggregation import aerobic_depth_mm  # noqa: E402
 from elm_proto.export import gel_to_stl  # noqa: E402
 from elm_proto.agents import OBJECTIVES_AGGREGATING, evaluate, objective_names  # noqa: E402
 from elm_proto.lattice import Genome, generate, voxelize  # noqa: E402
-from elm_proto.params import (aggregating, domain_size, hydration_sources, load_params,  # noqa: E402
-                              organism)
+from elm_proto.params import (aggregating, domain_size, grown_geometry, hydration_sources,  # noqa: E402
+                              load_params, organism)
 
 # ---------------------------------------------------------------- MORPHXGEN tokens
 BG, BG_DEEP, RAISE = "#f2f1ed", "#e7e6e1", "#fafaf8"
@@ -37,7 +37,8 @@ METRIC_SCALE = [[0, RAMP[2]], [0.35, RAMP[6]], [0.7, RAMP[7]], [1, RAMP[8]]]  # 
 CHANNEL_COLOR = RAMP[0]
 OBJ_COLORS = dict(zip(OBJECTIVES_AGGREGATING, [RAMP[1], RAMP[0], RAMP[7], RAMP[8], RAMP[6], RAMP[2], RAMP[5]]))
 OBJ_LABEL = {"hydration": "Hydration", "nutrient": "Nutrient", "livability": "Livability", "growth": "Growth",
-             "swelling": "Swelling", "colonisation": "Colonisation", "bridging": "Bridging"}
+             "swelling": "Swelling", "colonisation": "Colonisation", "bridging": "Bridging", "yield": "Yield"}
+OBJ_COLORS["yield"] = RAMP[5]
 
 st.set_page_config(page_title="ELM Lattice Lab", layout="wide")
 st.markdown(f"""
@@ -149,6 +150,19 @@ def lattice_figure(lat, height=640, title=None, values=None, metric="radius"):
     fig.update_scenes(xaxis=dict(ax, title="x mm"), yaxis=dict(ax, title="y mm"), zaxis=dict(ax, title="z mm"),
                       aspectmode="data", camera=dict(eye=dict(x=1.6, y=0.9, z=0.7)))
     return void_layout(fig, height, title)
+
+
+def solid_mesh(mask, voxel_um, color=RAMP[7], opacity=0.45, name="grown matrix"):
+    """Isosurface of a voxel mask, for the grown geometry mode."""
+    from scipy import ndimage
+    from skimage import measure
+    if mask is None or not mask.any():
+        return None
+    v, fc, _, _ = measure.marching_cubes(ndimage.gaussian_filter(np.pad(mask.astype(np.float32), 2), 0.6),
+                                         0.5, spacing=(voxel_um / 1000,) * 3)
+    v -= 2 * voxel_um / 1000
+    return go.Mesh3d(x=v[:, 0], y=v[:, 1], z=v[:, 2], i=fc[:, 0], j=fc[:, 1], k=fc[:, 2],
+                     color=color, opacity=opacity, name=name, showlegend=True, hoverinfo="skip")
 
 
 def metric_keys(p):
@@ -291,6 +305,11 @@ with sb.expander("Material mode", expanded=True):
                                                  float(ag.get("max_dead_core_fraction", 0.35)), 0.05)
         ag["max_pore_closure"] = st.slider("Guardrail · max pore closure", 0.1, 1.0,
                                            float(ag.get("max_pore_closure", 0.60)), 0.05)
+        geos = {"Lattice · struts drawn by space colonization": "lattice",
+                "Grown · the matrix builds the structure": "grown"}
+        cur_g = p.get("geometry_mode", "lattice")
+        p["geometry_mode"] = geos[st.radio("Where the geometry comes from", list(geos),
+                                           index=0 if cur_g == "lattice" else 1)]
         st.caption(f"Oxygen reaches about {aerobic_depth_mm(p):.2f} mm into a colonised pore at this inoculum. "
                    "Rates are the published bacterial-cellulose constants; the metrics do not depend on the organism.")
     else:
@@ -376,7 +395,15 @@ cells = [("Hydration", f"{best.scores['hydration']:.2f}", f"{100*m['hydration_re
          ("Livability", f"{best.scores['livability']:.2f}", f"{100*m['viable_volume_fraction']:.0f}% fully viable"),
          ("Growth", f"{m['growth_volume_mm3']:.0f}", f"mm³ · {100*m['gel_volume_fraction']:.0f}% gel"),
          ("Swelling", f"{best.scores['swelling']:.2f}", f"{m['swelling_mismatch_stress_MPa']:.2f} MPa mismatch")]
-if aggregating(p_run):
+if grown_geometry(p_run):
+    cells = cells[:3] + [
+        ("Yield", f"{best.scores['yield']:.2f}",
+         f"{100*m['grown_live_fraction']:.0f}% of the block grown and breathing"),
+        ("Grown", f"{100*m['grown_share_of_solid']:.0f}%",
+         f"of the solid · scaffold {100*m['scaffold_volume_fraction']:.0f}%"),
+        ("Dead core", f"{100*m['dead_core_fraction']:.0f}%",
+         f"deeper than {m['aerobic_depth_mm']:.2f} mm")]
+elif aggregating(p_run):
     cells = cells[:3] + [
         ("Colonisation", f"{best.scores['colonisation']:.2f}",
          f"{100*m['colonisation_reach']:.0f}% of pores reached"),
@@ -398,10 +425,27 @@ tab_lat, tab_gal, tab_fields, tab_curves, tab_agents, tab_front, tab_export = st
 
 with tab_lat:
     lat = best.lattice
-    met = metric_picker("met_best", p_run)
-    vals = metric_values(best, lat, met, p_run["domain"]["voxel_um"])
-    st.plotly_chart(lattice_figure(lat, 680, f"Winning lattice · width = radius, colour = {METRIC_TITLES[met]}, "
-                                   "sources coral", vals, met), width="stretch", theme=None)
+    vox_b = p_run["domain"]["voxel_um"]
+    if grown_geometry(p_run):
+        show = st.radio("Show", ["Grown solid", "Printed scaffold only", "Both"], horizontal=True, index=2)
+        fig = lattice_figure(lat, 680, "Winning design · blue = printed feeding scaffold, blush = grown matrix")
+        if show != "Printed scaffold only":
+            mesh = solid_mesh(best.fields.get("grown_matrix"), vox_b,
+                              opacity=1.0 if show == "Grown solid" else 0.45)
+            if mesh is not None:
+                fig.add_trace(mesh)
+        st.plotly_chart(fig, width="stretch", theme=None)
+        st.markdown(f'<div class="mx-sub">Nothing here draws a branch. The front advances where medium wicked up '
+                    f'from the sources meets oxygen from the open air, raised to the branchiness exponent '
+                    f'({best.genome.grow_oxygen_exp:.2f}), over {best.genome.grow_steps:.0f} layers. '
+                    f'Printed scaffold {100*m["scaffold_volume_fraction"]:.0f}% of the block, grown matrix '
+                    f'{100*m["grown_volume_fraction"]:.0f}%, surface '
+                    f'{m["grown_specific_surface_mm2_per_mm3"]:.1f} mm²/mm³.</div>', unsafe_allow_html=True)
+    else:
+        met = metric_picker("met_best", p_run)
+        vals = metric_values(best, lat, met, vox_b)
+        st.plotly_chart(lattice_figure(lat, 680, f"Winning lattice · width = radius, colour = {METRIC_TITLES[met]}, "
+                                       "sources coral", vals, met), width="stretch", theme=None)
     g = best.genome
     st.markdown(f'<div class="mx-sub">Growth genome · attractors {g.attractor_density:.1f}/mm³ (influence {g.influence_mm:.2f} mm, '
                 f'kill {g.kill_mm:.2f} mm) · step {g.step_mm:.2f} mm · tropism {g.tropism:+.2f} · height bias {g.height_bias:+.2f} · '
@@ -561,6 +605,9 @@ with tab_gal:
 with tab_export:
     vox = p_run["domain"]["voxel_um"]
     st.download_button("STL mesh of the winner", gel_to_stl(best.gel, vox), f"elm_lattice_{best.uid}.stl")
+    if grown_geometry(p_run) and best.scaffold is not None:
+        st.download_button("STL of the printed scaffold only", gel_to_stl(best.scaffold, vox),
+                           f"elm_scaffold_{best.uid}.stl")
     st.download_button("Lattice graph (JSON: nodes, struts, radii)", json.dumps(best.lattice.to_json()), f"elm_lattice_{best.uid}.json")
     summary = {"genome": best.genome.as_dict(), "metrics": {k: v for k, v in m.items() if not k.startswith("_")},
                "scores": best.scores, "params": p_run, "log": res.log}

@@ -64,6 +64,7 @@ organisms:                     # presets; all GUESS from general microbiology, r
     uptake_mol_per_cell_s: 0.0           # fixes its own carbon; nutrient = light-limited, not modelled
     K_half_mol_m3: 0.05
     oxygen_depth_um: 2000
+geometry_mode: lattice         # lattice = struts drawn by space colonization; grown = the matrix builds the structure (self-aggregating only)
 material_mode: top_down        # top_down = cells printed inside BSA-PEGDA; self_aggregating = microbial matrix grows in the pores
 aggregation:                   # self-aggregating mode: matrix grown in the pore space
   # Rate constants from the agent-based bacterial-nanocellulose study
@@ -97,6 +98,11 @@ aggregation:                   # self-aggregating mode: matrix grown in the pore
   max_dead_core_fraction: 0.35 # GUESS guardrail: gel deeper than the aerobic depth
   max_pore_closure: 0.60       # GUESS guardrail: a lattice that fills up stops being one
   min_self_choking_ratio: 0.70 # GUESS guardrail: matrix must not strangle its own supply
+  grown:                       # geometry_mode: grown
+    front_density_factor: 40   # DERIVED active layer 50 um at 1e9 cells/cm3, spread over a 125 um voxel
+    o2_iterations: 60          # warm-started between layers, so fewer sweeps are needed
+    max_solid_fraction: 0.55   # GUESS stop before the block is a solid
+    yield_target: 0.35         # GUESS breathing grown share of the block that scores full marks
 printer:                       # PUB Sun et al. 2025, Anycubic Photon Mono X 6K
   pixel_um: 34.4
   min_strut_diameter_um: 206
@@ -110,4 +116,4 @@ optimizer:
   elite: 4
   seed: 7
   weights: {hydration: 1.0, nutrient: 1.0, livability: 1.0, growth: 1.0, swelling: 0.5,
-            colonisation: 1.0, bridging: 0.5}
+            colonisation: 1.0, bridging: 0.5, yield: 1.0}

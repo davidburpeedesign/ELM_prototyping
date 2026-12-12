@@ -250,3 +250,83 @@ def test_aggregation_writes_need_maps_that_steer_the_next_growth():
     a = voxelize(generate(off, 4.0, 103, sources=src), 125)
     b = voxelize(generate(on, 4.0, 103, sources=src), 125)
     assert not np.array_equal(a, b)
+
+
+# ---------------------------------------------------------------- grown geometry
+def _grown_params(size=4.0):
+    p = load_params()
+    p["domain"]["size_mm"] = size
+    p["material_mode"] = "self_aggregating"
+    p["geometry_mode"] = "grown"
+    p["aggregation"]["days"] = 1.0
+    return p
+
+
+def test_grown_mode_builds_most_of_the_solid_and_prints_only_the_scaffold():
+    from elm_proto.agents import objective_names
+    p = _grown_params()
+    assert objective_names(p)[-1] == "yield"
+    d = evaluate(Genome(seed=3), p, keep=True)
+    m = d.metrics
+    assert m["scaffold_volume_fraction"] < m["grown_volume_fraction"]      # the organism builds most of it
+    assert m["grown_connected_fraction"] > 0.98                            # and it is one piece
+    assert 0.0 <= d.scores["yield"] <= 1.0
+    assert "colonisation_reach" not in m          # no pore colonisation on top: the matrix IS the solid
+    assert d.fields["grown_matrix"].sum() > 0
+    assert d.scaffold is not None and d.gel.sum() > d.scaffold.sum()
+
+
+def test_growth_needs_both_medium_and_air():
+    """The front only advances where medium wicked from a source meets oxygen,
+    so cutting either one off stops it."""
+    from elm_proto.grown import grow, scaffold_genome
+    from elm_proto.lattice import generate
+    from elm_proto.physics import wetting_masks
+    p = _grown_params()
+    g = Genome(seed=3)
+    lat = generate(scaffold_genome(g, 103), 4.0, 103, sources=hydration_sources(p))
+    scaf = voxelize(lat, 125)
+    pads, _, _ = wetting_masks(scaf, 125, p)
+    _, matrix, _ = grow(scaf, pads, 125, p, g)
+    assert matrix.sum() > 0
+
+    _, no_medium, _ = grow(scaf, np.zeros_like(pads), 125, p, g)   # no source pads
+    assert no_medium.sum() == 0
+
+    p_dark = _grown_params()
+    p_dark["aggregation"]["O2_threshold_mg_L"] = 100.0             # more oxygen than air can supply
+    _, no_air, _ = grow(scaf, pads, 125, p_dark, g)
+    assert no_air.sum() == 0
+
+
+def test_medium_supply_falls_with_the_path_back_to_a_pad():
+    from elm_proto.grown import medium_supply
+    solid = np.zeros((6, 6, 20), bool)
+    solid[3, 3, :] = True                                  # one upright column on a pad
+    pads = np.zeros((6, 6), bool)
+    pads[3, 3] = True
+    sup = medium_supply(solid, pads, 125, 1.0)
+    col = sup[3, 3, :]
+    assert col[0] > col[5] > col[-1] > 0                   # falls with height
+    assert sup[0, 0, 0] == 0.0                             # no path, no supply
+
+
+def test_a_sharper_oxygen_exponent_makes_a_more_open_form():
+    """The branchiness exponent is the only thing separating these two runs, so
+    it has to change the form: following oxygen harder screens the crevices."""
+    from elm_proto.grown import grow, grown_metrics, scaffold_genome
+    from elm_proto.lattice import generate
+    from elm_proto.physics import wetting_masks
+    from dataclasses import replace
+    p = _grown_params()
+    g = Genome(seed=3, grow_steps=30, grow_fraction=0.06, grow_noise=0.1)
+    lat = generate(scaffold_genome(g, 103), 4.0, 103, sources=hydration_sources(p))
+    scaf = voxelize(lat, 125)
+    pads, _, _ = wetting_masks(scaf, 125, p)
+    out = {}
+    for eta in (0.8, 3.5):
+        solid, matrix, fl = grow(scaf, pads, 125, p, replace(g, grow_oxygen_exp=eta))
+        out[eta] = grown_metrics(scaf, matrix, solid, fl["grown_supply"], 125)
+        out[eta]["solid"] = float(solid.mean())
+    assert out[3.5]["solid"] < out[0.8]["solid"]
+    assert out[3.5]["grown_specific_surface_mm2_per_mm3"] > out[0.8]["grown_specific_surface_mm2_per_mm3"]

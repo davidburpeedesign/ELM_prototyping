@@ -15,8 +15,8 @@ import numpy as np
 from scipy import ndimage
 
 from .aggregation import simulate_aggregation
-from .params import (RHO_WATER, Material, aggregating, hydration_sources, organism,
-                     saturation_vapour_density)
+from .params import (RHO_WATER, Material, aggregating, grown_geometry, hydration_sources,
+                     organism, saturation_vapour_density)
 
 AXES = (0, 1, 2)
 
@@ -359,7 +359,9 @@ def simulate(gel: np.ndarray, voxel_um: float, p: dict, keep_fields: bool = Fals
 
     # ---------- self-aggregating mode: matrix grown in the pore space ----------
     agg_cfg = dict(p.get("aggregation", {}))
-    agg_cfg["enabled"] = aggregating(p)
+    # in the grown geometry mode the matrix is already the solid, so there is
+    # no pore colonisation to simulate on top of it
+    agg_cfg["enabled"] = aggregating(p) and not grown_geometry(p)
     agg_metrics, agg_fields = simulate_aggregation(gel, voxel_um, {**p, "aggregation": agg_cfg},
                                                    supply, keep_fields=keep_fields)
 

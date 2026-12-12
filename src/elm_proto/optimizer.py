@@ -12,11 +12,11 @@ from typing import Callable
 
 import numpy as np
 
-from .agents import (HEAT, OBJECTIVES_TOP_DOWN, AggregationAgent, BreederAgent,
+from .agents import (HEAT, OBJECTIVES_TOP_DOWN, AggregationAgent, BreederAgent, GrownFormAgent,
                      Design, ExplorerAgent, GrowthAgent, HydrationAgent, LivabilityAgent, MaterialAgent,
                      NutrientAgent, PrintabilityAgent, SwellingAgent, evaluate, objective_names)
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome
-from .params import aggregating
+from .params import aggregating, grown_geometry
 
 OBJECTIVES = OBJECTIVES_TOP_DOWN
 
@@ -92,7 +92,7 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
     HEAT["value"] = 1.0
     best_f, stall = -np.inf, 0
     proposers = [hydration, nutrient, livability, growth, swelling, explorer]
-    aggregation = AggregationAgent(p) if aggregating(p) else None
+    aggregation = GrownFormAgent(p) if grown_geometry(p) else (AggregationAgent(p) if aggregating(p) else None)
     if aggregation:
         proposers.insert(4, aggregation)
     log = [f"[Material] {material.briefing(p)}"]
@@ -135,7 +135,7 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
                 log.append(f"  [Livability] {livability.assess(e)}")
                 log.append(f"  [Growth] {growth.assess(e)}")
                 if aggregation:
-                    log.append(f"  [Aggregation] {aggregation.assess(e)}")
+                    log.append(f"  [{aggregation.name}] {aggregation.assess(e)}")
                 log.append(f"  [Swelling] {swelling.assess(e)}")
                 log.append(f"  [Printability] {printer.assess(e, p)}")
                 log.append(f"  [Material] {material.assess(e)}")

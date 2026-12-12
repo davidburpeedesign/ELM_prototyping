@@ -13,15 +13,19 @@ import numpy as np
 from scipy import ndimage
 
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome, Lattice, generate, voxelize
-from .params import Material, aggregating, hydration_sources, organism
-from .physics import simulate
+from .grown import grow, grown_metrics, scaffold_genome
+from .params import Material, aggregating, grown_geometry, hydration_sources, organism
+from .physics import simulate, wetting_masks
 
 OBJECTIVES_TOP_DOWN = ("hydration", "nutrient", "livability", "growth", "swelling")
 OBJECTIVES_AGGREGATING = OBJECTIVES_TOP_DOWN + ("colonisation", "bridging")
+OBJECTIVES_GROWN = OBJECTIVES_TOP_DOWN + ("yield",)
 
 
 def objective_names(p: dict) -> tuple[str, ...]:
-    """The objective set for the material mode in use."""
+    """The objective set for the material and geometry modes in use."""
+    if grown_geometry(p):
+        return OBJECTIVES_GROWN
     return OBJECTIVES_AGGREGATING if aggregating(p) else OBJECTIVES_TOP_DOWN
 
 
@@ -35,6 +39,7 @@ class Design:
     feasible: bool = True
     lattice: Lattice | None = None
     gel: np.ndarray | None = None
+    scaffold: np.ndarray | None = None
     curves: dict = field(default_factory=dict)
     fields: dict = field(default_factory=dict)
     uid: int = 0
@@ -79,17 +84,38 @@ def _maybe_reseed(g: Genome, rng, p=0.5) -> Genome:
 # ---------------------------------------------------------------- evaluation
 def evaluate(genome: Genome, p: dict, origin: str = "", generation: int = 0, keep: bool = False) -> Design:
     dom, pr = p["domain"], p["printer"]
-    lat = generate(genome, dom["size_mm"], pr["min_strut_diameter_um"] / 2, sources=hydration_sources(p),
-                   max_pore_um=pr["max_wicking_pore_um"])
-    gel = voxelize(lat, dom["voxel_um"])
-    sim = simulate(gel, dom["voxel_um"], p, keep_fields=keep)
+    vox, min_r = dom["voxel_um"], pr["min_strut_diameter_um"] / 2
+    grown_fields = {}
+    if grown_geometry(p):
+        # the printed part is a sparse feeding scaffold; the organism grows the rest
+        lat = generate(scaffold_genome(genome, min_r), dom["size_mm"], min_r,
+                       sources=hydration_sources(p), max_pore_um=pr["max_wicking_pore_um"])
+        scaffold = voxelize(lat, vox)
+        pads, _, _ = wetting_masks(scaffold, vox, p)
+        gel, matrix, grown_fields = grow(scaffold, pads, vox, p, genome)
+    else:
+        lat = generate(genome, dom["size_mm"], min_r, sources=hydration_sources(p),
+                       max_pore_um=pr["max_wicking_pore_um"])
+        gel = scaffold = voxelize(lat, vox)
+        matrix = None
+    sim = simulate(gel, vox, p, keep_fields=keep)
     m = dict(sim.metrics)
-    m.update(PrintabilityAgent.measure(lat, gel, p))
+    # printability is a property of the printed part alone
+    m.update(PrintabilityAgent.measure(lat, scaffold, p))
+    if matrix is not None:
+        from .aggregation import aerobic_depth_mm
+        m.update(grown_metrics(scaffold, matrix, gel, grown_fields["grown_supply"], vox,
+                               aerobic_mm=aerobic_depth_mm(p)))
     m["nodes"], m["struts"] = len(lat.nodes), len(lat.edges)
     m["_max_pore_limit"] = pr["max_wicking_pore_um"]
     m["_allow_MPa"] = p["hydration"]["allowable_swelling_stress_MPa"]
+    fields = dict(sim.fields) if keep else {}
+    if keep and matrix is not None:
+        fields["grown_matrix"] = matrix
+        fields.update(grown_fields)
     d = Design(genome=genome, origin=origin, generation=generation, metrics=m, curves=sim.curves,
-               fields=sim.fields if keep else {}, lattice=lat if keep else None, gel=gel if keep else None)
+               fields=fields, lattice=lat if keep else None, gel=gel if keep else None,
+               scaffold=scaffold if keep else None)
     d.feasible = PrintabilityAgent.is_feasible(m, p)
     d.scores = objective_scores(m, p)
     return d
@@ -108,7 +134,11 @@ def objective_scores(m: dict, p: dict) -> dict:
     scores = {"hydration": float(hydration), "nutrient": float(m["nutrient_delivered_fraction"]),
               "livability": float(m["livability_score"]), "growth": float(growth),
               "swelling": float(max(swelling, 0.0))}
-    if aggregating(p):
+    if grown_geometry(p):
+        target = float(p.get("aggregation", {}).get("grown", {}).get("yield_target", 0.25))
+        # matrix the organism built that can still breathe, not matrix for its own sake
+        scores["yield"] = float(min(1.0, m.get("grown_live_fraction", 0.0) / max(target, 1e-9)))
+    elif aggregating(p):
         # how much of the pore space the matrix reaches, discounted when there is
         # barely any pore space to reach (a solid block with one wet pore must
         # not score full marks), and how much of the bridgeable gap it closes
@@ -352,6 +382,43 @@ class AggregationAgent:
         else:
             # room to spread without filling up
             g = _nudge(g, rng, kill_mm=+0.05, hollow_trunks=+0.06)
+        return _maybe_reseed(g, rng)
+
+
+class GrownFormAgent:
+    """Owns the grown geometry: how sparse the printed scaffold is, and how the
+    front advances. It trades yield against the dead core, because growing more
+    matrix than the structure can ventilate is the easy way to score badly."""
+    name = "Grown form"
+    objective = "yield"
+
+    def __init__(self, p):
+        self.p = p
+
+    def assess(self, d: Design) -> str:
+        m = d.metrics
+        return (f"Printed scaffold {100*m.get('scaffold_volume_fraction', 0):.0f}% of the block, grown matrix "
+                f"{100*m.get('grown_volume_fraction', 0):.0f}% ({100*m.get('grown_share_of_solid', 0):.0f}% of the solid), "
+                f"of which {100*m.get('grown_live_fraction', 0):.0f}% of the block still breathes; surface "
+                f"{m.get('grown_specific_surface_mm2_per_mm3', 0):.1f} mm2/mm3, medium reaches the last voxel at "
+                f"{m.get('grown_min_supply', 0):.2f} of source strength.")
+
+    def propose(self, g: Genome, d: Design, rng) -> Genome:
+        m = d.metrics
+        a = self.p.get("aggregation", {})
+        dead = m.get("dead_core_fraction", 0.0)
+        if dead > 0.5 * float(a.get("max_dead_core_fraction", 1.0)):
+            # growing itself shut: fewer layers, a sparser scaffold, sharper oxygen following
+            g = _nudge(g, rng, grow_steps=-0.10, scaffold_density=-0.08, grow_oxygen_exp=+0.10)
+        elif m.get("grown_min_supply", 1.0) < 0.1:
+            # the far matrix is barely fed: wick further, or stop reaching so far
+            g = _nudge(g, rng, grow_supply_mm=+0.12, grow_steps=-0.05)
+        elif m.get("grown_live_fraction", 0.0) < float(a.get("grown", {}).get("yield_target", 0.35)):
+            # room to build more and still breathe
+            g = _nudge(g, rng, grow_steps=+0.10, grow_fraction=+0.06)
+        else:
+            g = _nudge(g, rng, grow_noise=+0.10, grow_oxygen_exp=rng.normal(0, 0.12))
+        g = _need(g, d, "_need_dead", rng, mix=0.5)
         return _maybe_reseed(g, rng)
 
 
