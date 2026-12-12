@@ -78,6 +78,13 @@ class Material:
         return self.phi_print / phi - 1.0
 
 
+def aggregating(p: dict) -> bool:
+    """True when the self-aggregating material mode is on: a microbial matrix
+    grows in the pore space instead of the cells riding along inside the gel."""
+    return (str(p.get("material_mode", "top_down")) == "self_aggregating"
+            or bool(p.get("aggregation", {}).get("enabled", False)))
+
+
 def organism(p: dict) -> dict:
     """The selected organism's parameters (preset, with any overrides in p['livability'])."""
     name = p["livability"]["organism"]

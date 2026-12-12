@@ -15,11 +15,12 @@ import streamlit as st
 import yaml
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
+from elm_proto.aggregation import aerobic_depth_mm  # noqa: E402
 from elm_proto.export import gel_to_stl  # noqa: E402
-from elm_proto.optimizer import OBJECTIVES  # noqa: E402
-from elm_proto.agents import evaluate  # noqa: E402
+from elm_proto.agents import OBJECTIVES_AGGREGATING, evaluate, objective_names  # noqa: E402
 from elm_proto.lattice import Genome, generate, voxelize  # noqa: E402
-from elm_proto.params import domain_size, hydration_sources, load_params, organism  # noqa: E402
+from elm_proto.params import (aggregating, domain_size, hydration_sources, load_params,  # noqa: E402
+                              organism)
 
 # ---------------------------------------------------------------- MORPHXGEN tokens
 BG, BG_DEEP, RAISE = "#f2f1ed", "#e7e6e1", "#fafaf8"
@@ -34,8 +35,9 @@ COOL = RAMP[1]
 STRUT_COLORS = [RAMP[1], RAMP[2], RAMP[6], RAMP[7], RAMP[8]]  # thin (cool) -> thick (hot)
 METRIC_SCALE = [[0, RAMP[2]], [0.35, RAMP[6]], [0.7, RAMP[7]], [1, RAMP[8]]]  # low indigo -> high blush, visible on void
 CHANNEL_COLOR = RAMP[0]
-OBJ_COLORS = dict(zip(OBJECTIVES, [RAMP[1], RAMP[0], RAMP[7], RAMP[8], RAMP[6]]))
-OBJ_LABEL = {"hydration": "Hydration", "nutrient": "Nutrient", "livability": "Livability", "growth": "Growth", "swelling": "Swelling"}
+OBJ_COLORS = dict(zip(OBJECTIVES_AGGREGATING, [RAMP[1], RAMP[0], RAMP[7], RAMP[8], RAMP[6], RAMP[2], RAMP[5]]))
+OBJ_LABEL = {"hydration": "Hydration", "nutrient": "Nutrient", "livability": "Livability", "growth": "Growth",
+             "swelling": "Swelling", "colonisation": "Colonisation", "bridging": "Bridging"}
 
 st.set_page_config(page_title="ELM Lattice Lab", layout="wide")
 st.markdown(f"""
@@ -87,10 +89,11 @@ def _lines(P, e, axes=(0, 1, 2)):
 
 
 METRIC_FIELDS = {"radius": None, "hydration": "hydration", "nutrient": "nutrient",
-                 "livability": "livability", "growth": "growth"}
+                 "livability": "livability", "growth": "growth", "matrix": "matrix", "oxygen": "oxygen"}
 METRIC_TITLES = {"radius": "strut radius (µm)", "hydration": "water held while drying (share of full)",
                  "nutrient": "nutrient at the end (C / C at source)", "livability": "livability (share of target time)",
-                 "growth": "growth zone share"}
+                 "growth": "growth zone share", "matrix": "self-aggregated matrix (share of a full pore)",
+                 "oxygen": "oxygen in the pores at day 6 (mg/L)"}
 
 
 def strut_values(lat, field, voxel_um):
@@ -148,15 +151,23 @@ def lattice_figure(lat, height=640, title=None, values=None, metric="radius"):
     return void_layout(fig, height, title)
 
 
-def metric_picker(key):
-    return st.radio("Colour struts by", list(METRIC_FIELDS), horizontal=True, key=key,
+def metric_keys(p):
+    """Strut colour options; the matrix and oxygen fields exist only in the
+    self-aggregating mode."""
+    skip = () if aggregating(p) else ("matrix", "oxygen")
+    return [k for k in METRIC_FIELDS if k not in skip]
+
+
+def metric_picker(key, p):
+    return st.radio("Colour struts by", metric_keys(p), horizontal=True, key=key,
                     format_func=lambda k: k.capitalize())
 
 
 def metric_values(design, lat, metric, voxel_um):
-    if metric == "radius" or not design.fields:
+    field = design.fields.get(METRIC_FIELDS[metric]) if design.fields else None
+    if metric == "radius" or field is None:
         return None
-    return strut_values(lat, design.fields[METRIC_FIELDS[metric]], voxel_um)
+    return strut_values(lat, field, voxel_um)
 
 
 def thumb_figure(lat):
@@ -264,6 +275,27 @@ with sb.expander("Hydration and drying", expanded=False):
     h["h_mass_m_s"] = st.select_slider("Evaporation coefficient (m/s)", [1e-3, 2e-3, 5e-3, 1e-2, 2e-2], value=float(h["h_mass_m_s"]))
     h["vent_length_mm"] = st.number_input("Evaporation shading length (mm)", 0.1, 10.0, float(h["vent_length_mm"]), 0.1)
 
+with sb.expander("Material mode", expanded=True):
+    modes_m = {"Top-down · cells printed in the gel": "top_down",
+               "Self-aggregating · matrix grown in the pores": "self_aggregating"}
+    cur_m = p.get("material_mode", "top_down")
+    p["material_mode"] = modes_m[st.radio("Where the matrix comes from", list(modes_m),
+                                          index=0 if cur_m == "top_down" else 1)]
+    ag = p.setdefault("aggregation", {})
+    if aggregating(p):
+        ag["days"] = st.number_input("Growth window (days)", 0.5, 30.0, float(ag.get("days", 6.0)), 0.5)
+        ag["inoculum_cells_per_cm3"] = st.select_slider(
+            "Inoculum (cells/cm³)", [1e5, 1e6, 1e7, 1e8, 1e9], value=float(ag.get("inoculum_cells_per_cm3", 1e7)),
+            format_func=lambda v: f"{v:.0e}")
+        ag["max_dead_core_fraction"] = st.slider("Guardrail · max dead core", 0.0, 1.0,
+                                                 float(ag.get("max_dead_core_fraction", 0.35)), 0.05)
+        ag["max_pore_closure"] = st.slider("Guardrail · max pore closure", 0.1, 1.0,
+                                           float(ag.get("max_pore_closure", 0.60)), 0.05)
+        st.caption(f"Oxygen reaches about {aerobic_depth_mm(p):.2f} mm into a colonised pore at this inoculum. "
+                   "Rates are the published bacterial-cellulose constants; the metrics do not depend on the organism.")
+    else:
+        st.caption("Dead-core fraction is reported in both modes: gel deeper than the aerobic depth cannot breathe.")
+
 with sb.expander("Organism and nutrient", expanded=True):
     lv = p["livability"]
     names = list(p["organisms"])
@@ -302,8 +334,8 @@ with sb.expander("Domain and optimizer", expanded=True):
     o["elite"] = st.slider("Designs kept per generation", 2, 8, int(o["elite"]))
     o["seed"] = st.number_input("Random seed", 0, 10_000, int(o["seed"]))
     st.markdown('<div class="mx-label">Objective weights</div>', unsafe_allow_html=True)
-    for k in OBJECTIVES:
-        o["weights"][k] = st.slider(k.capitalize(), 0.0, 3.0, float(o["weights"][k]), 0.1)
+    for k in objective_names(p):
+        o["weights"][k] = st.slider(OBJ_LABEL[k], 0.0, 3.0, float(o["weights"].get(k, 1.0)), 0.1)
     workers = st.slider("CPU workers", 1, 8, 3)
 
 sb.download_button("Download these parameters (YAML)", yaml.safe_dump(p, sort_keys=False), "elm_params.yaml")
@@ -327,12 +359,14 @@ if res is None:
     st.markdown('<div class="mx-log">Set parameters on the left, then run the agents. Every lattice is grown from the '
                 'hydration point sources on the base: branches reach for attractors placed where the design needs '
                 'material, fuse into loops, and thicken along the water paths. Each generation the Hydration, Nutrient, '
-                'Livability, Growth, Swelling and Explorer agents read the simulated fields of every lead design and '
+                'Livability, Growth, Swelling, Explorer (and, in the self-aggregating mode, Aggregation) agents read the '
+                'simulated fields of every lead design and '
                 'rewrite where the next growth should go; the Printability agent repairs proposals; the coordinator '
                 'keeps the best printable balance.</div>', unsafe_allow_html=True)
     st.stop()
 
 p_run = st.session_state["p"]
+OBJECTIVES = objective_names(p_run)
 best = res.best
 m = best.metrics
 
@@ -342,12 +376,20 @@ cells = [("Hydration", f"{best.scores['hydration']:.2f}", f"{100*m['hydration_re
          ("Livability", f"{best.scores['livability']:.2f}", f"{100*m['viable_volume_fraction']:.0f}% fully viable"),
          ("Growth", f"{m['growth_volume_mm3']:.0f}", f"mm³ · {100*m['gel_volume_fraction']:.0f}% gel"),
          ("Swelling", f"{best.scores['swelling']:.2f}", f"{m['swelling_mismatch_stress_MPa']:.2f} MPa mismatch")]
-cols = st.columns(6)
+if aggregating(p_run):
+    cells = cells[:3] + [
+        ("Colonisation", f"{best.scores['colonisation']:.2f}",
+         f"{100*m['colonisation_reach']:.0f}% of pores reached"),
+        ("Bridging", f"{best.scores['bridging']:.2f}",
+         f"{100*m['pore_closure_fraction']:.0f}% of pore volume filled"),
+        ("Dead core", f"{100*m['dead_core_fraction']:.0f}%",
+         f"gel deeper than {m['aerobic_depth_mm']:.2f} mm")]
+cols = st.columns(len(cells) + 1)
 for col, (lab, val, sub) in zip(cols, cells):
     col.markdown(f'<div class="mx-cell"><div class="mx-label">{lab}</div><div class="mx-value">{val}</div>'
                  f'<div class="mx-sub">{sub}</div></div>', unsafe_allow_html=True)
 dot = '<span class="mx-dot"></span>' if best.feasible else '<span class="mx-off"></span>'
-cols[5].markdown(f'<div class="mx-cell"><div class="mx-label">Printable</div><div class="mx-value">{"YES" if best.feasible else "NO"}</div>'
+cols[len(cells)].markdown(f'<div class="mx-cell"><div class="mx-label">Printable</div><div class="mx-value">{"YES" if best.feasible else "NO"}</div>'
                  f'<div class="mx-sub">{dot}largest pore {m["max_pore_um"]:.0f} µm</div></div>', unsafe_allow_html=True)
 st.markdown('<div class="mx-rule"></div>', unsafe_allow_html=True)
 
@@ -356,7 +398,7 @@ tab_lat, tab_gal, tab_fields, tab_curves, tab_agents, tab_front, tab_export = st
 
 with tab_lat:
     lat = best.lattice
-    met = metric_picker("met_best")
+    met = metric_picker("met_best", p_run)
     vals = metric_values(best, lat, met, p_run["domain"]["voxel_um"])
     st.plotly_chart(lattice_figure(lat, 680, f"Winning lattice · width = radius, colour = {METRIC_TITLES[met]}, "
                                    "sources coral", vals, met), width="stretch", theme=None)
@@ -465,9 +507,9 @@ with tab_gal:
     gmax = max(x.generation for x in D)
     gr = f4.slider("Generations", 0, gmax, (0, gmax)) if gmax > 0 else (0, 0)
     W = p_run["optimizer"]["weights"]
-    wsum = sum(W.values()) or 1.0
+    wsum = sum(W.get(k, 0) for k in OBJECTIVES) or 1.0
     sel = [x for x in D if x.origin in pick and gr[0] <= x.generation <= gr[1] and (x.feasible or not only_ok)]
-    keyf = (lambda x: -sum(W[k] * x.scores[k] for k in OBJECTIVES) / wsum) if sort_k == "weighted" else \
+    keyf = (lambda x: -sum(W.get(k, 0) * x.scores[k] for k in OBJECTIVES) / wsum) if sort_k == "weighted" else \
            (lambda x: -x.generation) if sort_k == "generation" else (lambda x: -x.scores[sort_k])
     sel.sort(key=keyf)
     per = 12
@@ -493,7 +535,7 @@ with tab_gal:
         a, b = st.columns([3, 2])
         lat_c = regen_design(chosen, p_run)
         sims = st.session_state.setdefault("gal_sims", {})
-        met_g = a.radio("Colour struts by", list(METRIC_FIELDS), horizontal=True, key="met_gal",
+        met_g = a.radio("Colour struts by", metric_keys(p_run), horizontal=True, key="met_gal",
                         format_func=lambda k: k.capitalize())
         if met_g != "radius" and chosen.uid not in sims and chosen.uid != best.uid:
             with st.spinner("Simulating this lattice for its fields"):

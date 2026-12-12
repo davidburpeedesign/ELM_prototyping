@@ -142,3 +142,80 @@ def test_need_maps_come_back_from_simulation():
     for k in ("_need_dry", "_need_dead", "_need_starved", "_need_room"):
         v = np.asarray(d.metrics[k])
         assert v.size == 64 and np.isfinite(v).all()
+
+
+# ---------------------------------------------------------------- self-aggregating mode
+def test_aerobic_depth_matches_the_published_one_millimetre():
+    """sqrt(D / (c_resp * N)) at the published inoculum reproduces the ~1 mm
+    active depth the bacterial-nanocellulose study reports."""
+    from elm_proto.aggregation import aerobic_depth_mm
+    assert 0.8 < aerobic_depth_mm(load_params()) < 2.0
+
+
+def test_tortuosity_law_falls_with_matrix():
+    from elm_proto.aggregation import tortuosity
+    cfg = load_params()["aggregation"]
+    assert abs(float(tortuosity(0.0, cfg)) - 0.8) < 1e-9
+    w = np.array([0.0, 1e-4, 1e-3, 1e-2])
+    chi = np.asarray(tortuosity(w, cfg))
+    assert np.all(np.diff(chi) < 0) and chi[-1] > 0.45
+
+
+def test_dead_core_fraction_is_geometry_only():
+    from elm_proto.aggregation import dead_core_fraction
+    thin = np.zeros((20, 20, 20), bool)
+    thin[9:11, :, 9:11] = True                      # a 250 um strut, all of it near air
+    assert dead_core_fraction(thin, 125, 1.0) == 0.0
+    solid = np.ones((20, 20, 20), bool)             # no open pore at all
+    assert dead_core_fraction(solid, 125, 1.0) == 1.0
+
+
+def test_self_aggregating_mode_adds_objectives_and_metrics():
+    from elm_proto.agents import objective_names
+    p = load_params()
+    p["domain"]["size_mm"] = 4.0
+    p["aggregation"]["days"] = 1.0
+    assert "colonisation" not in objective_names(p)
+    plain = evaluate(Genome(seed=3), p)
+    assert "colonisation_reach" not in plain.metrics      # not simulated in top-down mode
+    assert 0.0 <= plain.metrics["dead_core_fraction"] <= 1.0   # but the geometry guardrail always is
+
+    p["material_mode"] = "self_aggregating"
+    assert objective_names(p)[-2:] == ("colonisation", "bridging")
+    d = evaluate(Genome(seed=3), p)
+    for k in ("colonisation", "bridging"):
+        assert 0.0 <= d.scores[k] <= 1.0
+    for k in ("aerobic_pore_fraction", "colonisation_reach", "bridging_fraction",
+              "self_choking_ratio", "pore_closure_fraction", "viable_matrix_density_g_cm3"):
+        assert np.isfinite(d.metrics[k])
+    assert d.metrics["self_choking_ratio"] <= 1.0        # matrix only ever lowers diffusivity
+
+
+def test_a_denser_inoculum_suffocates_the_pores_sooner():
+    """More cells consume more oxygen, so the aerobic share of the pore space
+    falls: this is the mechanism behind the 1 mm active depth."""
+    p = load_params()
+    p["domain"]["size_mm"] = 4.0
+    p["material_mode"] = "self_aggregating"
+    p["aggregation"]["days"] = 1.0
+    gel = voxelize(generate(Genome(seed=3), 4.0, 103, sources=hydration_sources(p)), 125)
+    p["aggregation"]["inoculum_cells_per_cm3"] = 1.0e6
+    light = simulate(gel, 125, p).metrics["aerobic_pore_fraction"]
+    p["aggregation"]["inoculum_cells_per_cm3"] = 1.0e9
+    heavy = simulate(gel, 125, p).metrics["aerobic_pore_fraction"]
+    assert heavy < light
+
+
+def test_thick_gel_fails_the_dead_core_guardrail():
+    from elm_proto.agents import aggregation_guardrails_ok
+    p = load_params()
+    a = p["aggregation"]
+    assert aggregation_guardrails_ok({"dead_core_fraction": 0.0}, p)
+    assert not aggregation_guardrails_ok({"dead_core_fraction": a["max_dead_core_fraction"] + 0.01}, p)
+    p["material_mode"] = "self_aggregating"
+    assert not aggregation_guardrails_ok(
+        {"dead_core_fraction": 0.0, "pore_closure_fraction": a["max_pore_closure"] + 0.01,
+         "self_choking_ratio": 1.0}, p)
+    assert not aggregation_guardrails_ok(
+        {"dead_core_fraction": 0.0, "pore_closure_fraction": 0.0,
+         "self_choking_ratio": a["min_self_choking_ratio"] - 0.01}, p)

@@ -6,7 +6,43 @@ voxelized and simulated with water and nutrient fed from **point hydration sourc
 **hydration**, **nutrient delivery**, **livability** and **growth volume** of the chosen organism (with even
 **swelling** as a guardrail), checked for **printability**, and the agents iterate toward the best printable
 balance. Every lattice the agents generate can be browsed in the **Gallery** tab, and struts can be coloured by
-hydration, nutrient, livability or growth.
+hydration, nutrient, livability or growth. A second **material mode** grows a self-aggregating microbial
+matrix in the pore space instead of printing the cells into the gel (see below).
+
+## Material modes
+
+The sidebar picks where the matrix comes from.
+
+**Top-down** (default) is the original model: cells are printed inside the BSA-PEGDA gel and ride along.
+
+**Self-aggregating** grows a microbial matrix in the pore space of the printed lattice instead. One biomass
+field and one oxygen field are solved on the same voxel grid: cells colonise pores that the hydration sources
+keep fed, consume oxygen, and secrete matrix; the matrix lowers the local diffusivity through the published
+tortuosity law, so colonisation throttles its own supply. Rate constants come from the agent-based bacterial
+nanocellulose cultivation study (Cellulose 2026, doi 10.1007/s10570-026-07284-w), the only self-aggregating
+system with a complete published parameter set. Cellulose is the **calibration** organism, not necessarily the
+printed one: every metric is a property of the fields, so swapping the organism changes the constants and not
+the scores.
+
+The derived aerobic depth, sqrt(D / (c_resp x N)) at the published inoculum, comes out at about 1.3 mm, which
+reproduces the roughly 1 mm active depth that study reports. That single number is the design rule: a strut
+wide enough to hold water can still be too wide to breathe.
+
+| Metric | Role | Means |
+| --- | --- | --- |
+| `dead_core_fraction` | guardrail (**both modes**) | gel deeper than the aerobic depth from any pore open to air |
+| `aerobic_pore_fraction` | objective input | pore voxels still above 0.06 mg/L oxygen at the end of the run |
+| `colonisation_reach` | objective `colonisation` | share of pore space the matrix reaches, discounted when there is little pore space |
+| `bridging_fraction` | objective `bridging` | closable gaps (under `bridge_gap_um`) that the matrix actually closes |
+| `viable_matrix_density_g_cm3` | reported | matrix in pores that are both fed and aerobic, per cm3 of block |
+| `pore_closure_fraction` | guardrail | pore volume filled; a lattice that fills up stops being one |
+| `self_choking_ratio` | guardrail | diffusivity at the end over the start |
+| `depth_uniformity_cv` | diagnostic | spread of matrix with depth. Deliberately **not** an objective: a graded matrix may be what you want, and maximising evenness would design the gradient out |
+| `limited_by_medium_fraction`, `limited_by_oxygen_fraction` | diagnostic | which supply binds, per pore |
+
+In this mode the optimizer runs two extra objectives (`colonisation`, `bridging`) and an **Aggregation**
+agent that thins gel with a dead core, wicks medium further in when the matrix is starved, and tightens the
+growth when gaps are too wide to bridge. Struts can be coloured by the matrix and oxygen fields.
 
 All material, hydration, livability and printer numbers are provisional defaults from the project research
 (`config/defaults.yaml`, each tagged PUB / DERIVED / GUESS). Replace them with prototype measurements as they
@@ -42,6 +78,7 @@ A default run (5 x 10 x 5 mm, 125 um voxels, 6 generations) evaluates about 170 
 | Growth | Gel that stays wet, fed and oxygenated (mm3), per region | Adds gel where it would live, trims it where it dies |
 | Swelling | Uneven swelling between thick and thin regions | Smooths the regional grading fields and gradients |
 | Printability | Min strut and gap (206 um), sealed resin pockets, max wicking pore (1 mm), connectivity | Repairs every proposal before it is simulated |
+| Aggregation (self-aggregating mode only) | Oxygen depth, matrix reach, bridging, pore closure and self-choking | Thins gel that cannot breathe; wicks medium further in; tightens growth so gaps can close |
 | Explorer | Nothing in particular | Random jumps, random regional grading and fresh seeds, to keep the search stochastic |
 | Breeder | Two lead designs | Crossover, gene by gene and region by region |
 | Coordinator | Your objective weights | Keeps the designs with the best weighted, printable balance; widens the mutation size when the search stalls; records the trade-off front |

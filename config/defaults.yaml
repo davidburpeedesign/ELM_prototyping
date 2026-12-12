@@ -64,6 +64,39 @@ organisms:                     # presets; all GUESS from general microbiology, r
     uptake_mol_per_cell_s: 0.0           # fixes its own carbon; nutrient = light-limited, not modelled
     K_half_mol_m3: 0.05
     oxygen_depth_um: 2000
+material_mode: top_down        # top_down = cells printed inside BSA-PEGDA; self_aggregating = microbial matrix grows in the pores
+aggregation:                   # self-aggregating mode: matrix grown in the pore space
+  # Rate constants from the agent-based bacterial-nanocellulose study
+  # (Cellulose 2026, doi 10.1007/s10570-026-07284-w). Cellulose is the
+  # calibration organism; the metrics are organism-agnostic.
+  enabled: false               # set by material_mode; override to force it on
+  days: 6.0                    # PUB growth window the published yield is quoted at
+  step_hours: 1.0              # DERIVED biomass step (solutes are quasi-steady between steps)
+  o2_every_steps: 12           # DERIVED re-solve oxygen every 12 h; it tracks biomass slowly
+  o2_iterations: 400           # solver cap for the steady oxygen field
+  mu_max_per_h: 0.192          # PUB maximum specific growth rate
+  lag_hours: 12.0              # PUB initial lag
+  lag_factor: 0.65             # PUB 0.125/0.192 during the lag
+  matrix_g_per_cell_h: 9.1e-13 # PUB maximum matrix production per cell
+  resp_L_per_cell_h: 4.85e-10  # PUB oxygen uptake coefficient, linear in local O2
+  D_O2_um2_s: 2260.0           # PUB oxygen diffusivity in water
+  O2_saturation_mg_L: 7.51     # PUB saturation at 30 C
+  O2_threshold_mg_L: 0.06      # PUB oxygen below this stops activity
+  chi_medium: 0.8              # PUB tortuosity of the medium
+  chi_drop: 0.4                # PUB matrix term of the tortuosity law
+  chi_half_w: 4.0e-4           # PUB half-weight-fraction of the tortuosity law
+  inoculum_cells_per_cm3: 1.0e7  # PUB initial density in the BNC study
+  max_cells_per_cm3: 1.0e9     # GUESS packing limit in a colonised pore
+  dense_matrix_w: 0.02         # GUESS weight fraction counted as a full pore
+  aerobic_depth_mm: 0          # 0 = derive sqrt(D / (c_resp * N0)), about 1 mm
+  supply_threshold: 0.05       # GUESS medium supply a pore needs to feed growth
+  reach_threshold: 0.05        # GUESS matrix occupancy that counts as colonised
+  min_pore_fraction: 0.20      # GUESS pore space a design needs before reach counts in full
+  bridge_gap_um: 250           # GUESS gap narrow enough for matrix to bridge
+  bridge_threshold: 0.5        # GUESS occupancy that counts as a bridge
+  max_dead_core_fraction: 0.35 # GUESS guardrail: gel deeper than the aerobic depth
+  max_pore_closure: 0.60       # GUESS guardrail: a lattice that fills up stops being one
+  min_self_choking_ratio: 0.70 # GUESS guardrail: matrix must not strangle its own supply
 printer:                       # PUB Sun et al. 2025, Anycubic Photon Mono X 6K
   pixel_um: 34.4
   min_strut_diameter_um: 206
@@ -76,4 +109,5 @@ optimizer:
   generations: 6
   elite: 4
   seed: 7
-  weights: {hydration: 1.0, nutrient: 1.0, livability: 1.0, growth: 1.0, swelling: 0.5}
+  weights: {hydration: 1.0, nutrient: 1.0, livability: 1.0, growth: 1.0, swelling: 0.5,
+            colonisation: 1.0, bridging: 0.5}

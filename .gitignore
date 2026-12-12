@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 runs/
 .pytest_cache/
+src/*.egg-info/

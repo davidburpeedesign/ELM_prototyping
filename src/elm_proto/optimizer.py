@@ -12,11 +12,13 @@ from typing import Callable
 
 import numpy as np
 
-from .agents import (HEAT, BreederAgent, Design, ExplorerAgent, GrowthAgent, HydrationAgent, LivabilityAgent,
-                     MaterialAgent, NutrientAgent, PrintabilityAgent, SwellingAgent, evaluate)
+from .agents import (HEAT, OBJECTIVES_TOP_DOWN, AggregationAgent, BreederAgent,
+                     Design, ExplorerAgent, GrowthAgent, HydrationAgent, LivabilityAgent, MaterialAgent,
+                     NutrientAgent, PrintabilityAgent, SwellingAgent, evaluate, objective_names)
 from .lattice import BOUNDS, FIELD_BOUNDS, N_REGIONS, Genome
+from .params import aggregating
 
-OBJECTIVES = ("hydration", "nutrient", "livability", "growth", "swelling")
+OBJECTIVES = OBJECTIVES_TOP_DOWN
 
 
 @dataclass
@@ -46,13 +48,13 @@ def random_genome(rng) -> Genome:
     return Genome(**vals, seed=int(rng.integers(1, 2**31 - 1))).clipped()
 
 
-def fitness(designs: list[Design], weights: dict) -> np.ndarray:
+def fitness(designs: list[Design], weights: dict, objectives: tuple[str, ...] = OBJECTIVES) -> np.ndarray:
     """Weighted sum of per-objective normalised ranks (scale-free), with
     infeasible designs always ranked below feasible ones."""
     n = len(designs)
     f = np.zeros(n)
-    wsum = sum(weights.values()) or 1.0
-    for k in OBJECTIVES:
+    wsum = sum(weights.get(k, 0) for k in objectives) or 1.0
+    for k in objectives:
         v = np.array([d.scores[k] for d in designs])
         rank = v.argsort().argsort() / max(n - 1, 1)
         span = v.max() - v.min()
@@ -62,9 +64,9 @@ def fitness(designs: list[Design], weights: dict) -> np.ndarray:
     return f
 
 
-def pareto_front(designs: list[Design]) -> list[Design]:
+def pareto_front(designs: list[Design], objectives: tuple[str, ...] = OBJECTIVES) -> list[Design]:
     feas = [d for d in designs if d.feasible] or designs
-    S = np.array([[d.scores[k] for k in OBJECTIVES] for d in feas])
+    S = np.array([[d.scores[k] for k in objectives] for d in feas])
     keep = []
     for i in range(len(feas)):
         dominated = np.any(np.all(S >= S[i], axis=1) & np.any(S > S[i], axis=1))
@@ -75,6 +77,7 @@ def pareto_front(designs: list[Design]) -> list[Design]:
 
 def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: int | None = None) -> RunResult:
     opt = p["optimizer"]
+    objs = objective_names(p)
     rng = np.random.default_rng(opt["seed"])
     weights = opt["weights"]
     elite_n = int(opt["elite"])
@@ -89,6 +92,9 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
     HEAT["value"] = 1.0
     best_f, stall = -np.inf, 0
     proposers = [hydration, nutrient, livability, growth, swelling, explorer]
+    aggregation = AggregationAgent(p) if aggregating(p) else None
+    if aggregation:
+        proposers.insert(4, aggregation)
     log = [f"[Material] {material.briefing(p)}"]
     contributions = {a.name: 0 for a in proposers}
     contributions["Seed"] = 0
@@ -118,23 +124,25 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
         all_designs = list(pop)
         history = []
         for gen in range(1, gens + 1):
-            f = fitness(pop, weights)
+            f = fitness(pop, weights, objs)
             order = np.argsort(-f)
             elites = [pop[i] for i in order[:elite_n]]
             for e in elites[:1]:
                 log.append(f"[Gen {gen}] Lead design #{e.uid} ({e.origin}): " + ", ".join(
-                    f"{k} {e.scores[k]:.2f}" for k in OBJECTIVES))
+                    f"{k} {e.scores[k]:.2f}" for k in objs))
                 log.append(f"  [Hydration] {hydration.assess(e)}")
                 log.append(f"  [Nutrient] {nutrient.assess(e)}")
                 log.append(f"  [Livability] {livability.assess(e)}")
                 log.append(f"  [Growth] {growth.assess(e)}")
+                if aggregation:
+                    log.append(f"  [Aggregation] {aggregation.assess(e)}")
                 log.append(f"  [Swelling] {swelling.assess(e)}")
                 log.append(f"  [Printability] {printer.assess(e, p)}")
                 log.append(f"  [Material] {material.assess(e)}")
             # step-size adaptation: widen the search after a stall, narrow it after progress
             lead = pop[order[0]]
-            wsum = sum(weights.values()) or 1.0
-            lead_f = sum(weights.get(k, 0) * lead.scores[k] for k in OBJECTIVES) / wsum
+            wsum = sum(weights.get(k, 0) for k in objs) or 1.0
+            lead_f = sum(weights.get(k, 0) * lead.scores[k] for k in objs) / wsum
             if lead_f > best_f + 1e-4:
                 best_f, stall = lead_f, 0
                 HEAT["value"] = max(0.7, HEAT["value"] * 0.85)
@@ -158,14 +166,14 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
                 uid += 1; d.uid = uid
             all_designs += kids
             merged = elites + kids + [pop[i] for i in order[elite_n:elite_n * 2]]
-            f2 = fitness(merged, weights)
+            f2 = fitness(merged, weights, objs)
             o2 = np.argsort(-f2)
             pop = [merged[i] for i in o2[: elite_n * 3]]
             for d in pop[:elite_n]:
                 if d.generation == gen:
                     contributions[d.origin] = contributions.get(d.origin, 0) + 1
             b = pop[0]
-            history.append({"generation": gen, **{k: b.scores[k] for k in OBJECTIVES},
+            history.append({"generation": gen, **{k: b.scores[k] for k in objs},
                             "feasible_share": float(np.mean([d.feasible for d in kids]))})
         best = pop[0]
         say(0.97, "Re-evaluating the winner with full fields")
@@ -173,7 +181,7 @@ def run(p: dict, progress: Callable[[float, str], None] | None = None, workers: 
         best_full.uid = best.uid
         log.append(f"[Coordinator] Winner #{best.uid} from the {best.origin} agent, generation {best.generation}.")
         return RunResult(best=best_full, population=pop, history=history, log=log,
-                         contributions=contributions, pareto=pareto_front(all_designs), all_designs=all_designs)
+                         contributions=contributions, pareto=pareto_front(all_designs, objs), all_designs=all_designs)
     finally:
         if pool:
             pool.shutdown()
